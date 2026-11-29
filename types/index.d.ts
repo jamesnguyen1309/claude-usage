@@ -111,11 +111,17 @@ export type LiveRun = {
   tokens: number
   calls: number
   agentsRunning: number
+  /** Set while it waits on the person: a question put to them, or a permission prompt. */
+  waiting?: { kind: 'question' | 'permission'; tool: string; since: number }
 }
 
 /** One session's entry in the all-sessions ledger: written by that session alone. */
 export type LedgerEntry = {
   session: string
+  /** The session's own id (its transcript's name): what the desktop app's resume link opens. */
+  sessionId?: string
+  /** Whether the desktop app draws it, so a link there switches to it rather than importing it. */
+  isDesktop?: boolean
   /** When the session last wrote it ($.clock.now() ms): a heartbeat while it is open. */
   updatedAt: number
   startedAt: number

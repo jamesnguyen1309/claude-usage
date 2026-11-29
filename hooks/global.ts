@@ -41,21 +41,27 @@ export const putEntry = (ledger: LedgerEntry[], entry: LedgerEntry, at: number):
 /** A session that wrote nothing for this long is gone (killed, or its machine asleep). */
 export const STALE_MS = 2 * 60_000
 
-export type SessionState = 'running' | 'idle' | 'ended' | 'silent'
+export type SessionState = 'waiting' | 'running' | 'idle' | 'ended' | 'silent'
 
 /** What a session is doing, as its entry says, from how recently it wrote. */
 /** Silent this long, a session was closed without saying so (its terminal tab or window shut). */
 export const GONE_MS = 10 * 60_000
 
 export const stateOf = (e: LedgerEntry, now: number): SessionState =>
-  e.endedAt !== undefined || now - e.updatedAt > GONE_MS ? 'ended' : now - e.updatedAt > STALE_MS ? 'silent' : e.live ? 'running' : 'idle'
+  e.endedAt !== undefined || now - e.updatedAt > GONE_MS ? 'ended' : now - e.updatedAt > STALE_MS ? 'silent' : e.live?.waiting ? 'waiting' : e.live ? 'running' : 'idle'
 
 /** Sessions shown in All sessions: touched within this. */
 const SHOWN_MS = 24 * HOUR
 
-/** The sessions to list, this one first, then the running ones, then by latest activity. */
+/**
+ * The sessions to list: the ones waiting on the person first (they need you), then this one, then
+ * the running ones, then by latest activity.
+ */
 export const sessionsToShow = (ledger: LedgerEntry[], mine: string, now: number, n: number): LedgerEntry[] => {
-  const rank = (e: LedgerEntry) => (e.session === mine ? 0 : stateOf(e, now) === 'running' ? 1 : 2)
+  const rank = (e: LedgerEntry) => {
+    const s = stateOf(e, now)
+    return s === 'waiting' ? 0 : e.session === mine ? 1 : s === 'running' ? 2 : 3
+  }
   return ledger
     .filter(e => e.session === mine || now - e.updatedAt < SHOWN_MS)
     .sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt)

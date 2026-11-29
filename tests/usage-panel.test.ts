@@ -483,6 +483,8 @@ test('all sessions: the others’ work shows live, and each limit estimates what
     'global-ledger': [
       {
         session: 'other',
+        sessionId: '11111111-2222-4333-8444-555555555555',
+        isDesktop: true,
         updatedAt: start + 29 * 60_000,
         startedAt: start,
         label: 'Deploy staging',
@@ -492,6 +494,12 @@ test('all sessions: the others’ work shows live, and each limit estimates what
       },
     ],
   } as never)
+  // The system's opener, which the Open button runs.
+  let ran: readonly string[] = []
+  on('process.run', async (_$, e) => {
+    ran = (e as { argv: readonly string[] }).argv
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
   on('session.measure', async () => ({ changed: [] }) as never)
   on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', async () => ({ text: '' }))
@@ -531,6 +539,10 @@ test('all sessions: the others’ work shows live, and each limit estimates what
   const sessions = (await svgProps(desk, /^Sessions: /))?.alt
   expect(sessions).toMatch(/This session · Write the docs \(idle\)/)
   expect(sessions).toMatch(/Deploy staging \(working\): “Roll back the API” · 5m 00s · ≈\$0\.120 · 40k tokens · 1 subagent running/)
+  // Another session the desktop app draws: a button that switches to it there.
+  expect((await desk.find({ type: 'Button', key: 'open:other' }))?.props).toMatchObject({ label: 'Deploy staging' })
+  await desk.press({ key: 'open:other' })
+  expect(ran.at(-1)).toBe('claude://resume?session=11111111-2222-4333-8444-555555555555')
   const five = (await svgProps(desk, /^5-hour limit: /))?.alt
   expect(five).toMatch(/Used this window · all sessions: \$1\.00 · 122k tokens · 2 prompts · 2 sessions/)
   expect(five).toMatch(/Left · 1% ≈ \$0\.200: ≈\$15\.00 · 1\.8M tokens · ~30 prompts/)
@@ -603,4 +615,68 @@ test('a 7-day pace is not forecast from under 3 hours of readings', async ($, on
   expect((await svgProps(desk, /^7-day limit: /))?.alt).toMatch(/measuring…/)
   await desk.unmount()
   expect(toasts).toBe(0)
+})
+
+test('a session waiting on your answer is lit, listed first, and announced once', async ($, on) => {
+  const start = Date.parse('2026-10-18T10:00:00Z')
+  const clock = mock.clock(on, { now: start })
+  mock.store(on, {
+    'global-ledger': [
+      {
+        session: 'idle', updatedAt: start, startedAt: start - 60 * 60_000, label: 'Tidy the docs', costUsd: 0.2,
+        prompts: [{ id: 'i1', session: 'idle', text: 'Tidy the docs', startedAt: start - 50 * 60_000, endedAt: start - 40 * 60_000, status: 'done', usd: 0.2, tokens: 50_000, calls: 2 }],
+      },
+      {
+        session: 'deploy', sessionId: '11111111-2222-4333-8444-555555555555', isDesktop: true, updatedAt: start, startedAt: start - 30 * 60_000, label: 'Deploy staging', costUsd: 1.1,
+        live: { text: 'Push the release', startedAt: start - 5 * 60_000, model: 'claude-opus-5-5', usd: 0.3, tokens: 90_000, calls: 4, agentsRunning: 0, waiting: { kind: 'permission', tool: 'Bash', since: start - 90_000 } },
+        prompts: [],
+      },
+    ],
+  } as never)
+  const toasts: string[] = []
+  on('ui.toast', async (_$, e) => {
+    toasts.push((e as { text: string }).text)
+    return { value: undefined } as never
+  })
+  on('session.start', async (_$, e) => ({ cwd: (e as { cwd: string }).cwd }) as never)
+  on('command.register', async () => ({ value: { command: 'usage-panel' } }) as never)
+  on('session.surfaces', async () => ({ value: ['desktop'] }) as never)
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  on('session.measure', async () => ({ changed: [] }) as never)
+  await $.session.start({ cwd: "/tmp" } as never)
+  // The ticker reads the others within a few seconds, and says so once however often it reads.
+  await clock.advance(4_000)
+  await clock.advance(4_000)
+  expect(toasts.filter(t => /needs your answer/.test(t))).toEqual(['“Deploy staging” needs your answer: permission to use Bash'])
+
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
+  expect(await desk.find({ type: 'Text', text: /^All sessions · 1 needs you$/ })).toBeDefined()
+  const sessions = (await svgProps(desk, /^Sessions: /))?.alt
+  expect(sessions).toMatch(/^Sessions: Deploy staging \(needs your answer\): Needs your answer: permission to use Bash · waiting 1m 38s · “Push the release”; This session/)
+  expect((await desk.find({ type: 'Button', key: 'open:deploy' }))?.props).toMatchObject({ variant: 'primary' })
+  await desk.unmount()
+
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
+  expect(await term.find({ type: 'Text', text: /^── All sessions · 1 needs you ─/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^ {2}! Deploy staging/ })).toBeDefined()
+  await term.unmount()
+})
+
+test('this session counts as waiting once a permission prompt has asked you for 4 seconds', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.parse('2026-10-18T10:00:00Z') })
+  mock.store(on)
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('tool.check', async () => ({ decision: 'ask' }) as never)
+  await $.turn.start({ text: 'Ship it', turnId: 't1' })
+  await $.tool.check({ tool: 'Bash', input: { command: 'git push' }, tool_use_id: 'p1', approver: 'person' } as never)
+  const sessionsAlt = async () => {
+    const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
+    const alt = (await svgProps(desk, /^Sessions: /))?.alt
+    await desk.unmount()
+    return alt
+  }
+  // Under 4 seconds it may still be auto mode's classifier deciding: not yet.
+  expect(await sessionsAlt()).toMatch(/This session · Ship it \(working\)/)
+  await clock.advance(5_000)
+  expect(await sessionsAlt()).toMatch(/This session · Ship it \(needs your answer\): Needs your answer: permission to use Bash · waiting 5s/)
 })

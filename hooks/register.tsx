@@ -23,6 +23,7 @@ import {
   modelName,
   nextReset,
   modelColor,
+  NEEDS_YOU,
   promptCard,
   sessionLine,
   sessionsCard,
@@ -128,7 +129,24 @@ const toLedger = (p: PromptRun, session: string, sessionUsd: number, at: number)
   calls: promptCalls(p),
 })
 
-const liveOf = (list: PromptRun[], sessionUsd: number): LiveRun | undefined => {
+// What this session waits on the person for, by tool call: a question put to them (its tool call
+// lasts until they answer), or a permission prompt (a check that asks a person). Module scope: a
+// reload drops it, as the call it waited on is redrawn.
+const QUESTION_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
+const asks = new Map<string, { kind: 'question' | 'permission'; tool: string; since: number }>()
+/** A permission ask counts once it has waited this long: auto mode's classifier answers most sooner. */
+const ASK_SHOWN_MS = 4000
+
+/** The oldest ask still waiting on the person, once it counts. */
+const waitingAt = (at: number): LiveRun['waiting'] => {
+  const shown = [...asks.values()].filter(a => a.kind === 'question' || at - a.since >= ASK_SHOWN_MS)
+  return shown.sort((a, b) => a.since - b.since)[0]
+}
+
+// Other sessions' waits already announced, by session and when it began.
+const announced = new Set<string>()
+
+const liveOf = (list: PromptRun[], sessionUsd: number, at: number): LiveRun | undefined => {
   const p = list.findLast(r => r.status === 'running')
   if (!p) return undefined
   return {
@@ -139,6 +157,7 @@ const liveOf = (list: PromptRun[], sessionUsd: number): LiveRun | undefined => {
     tokens: total(promptTokens(p)),
     calls: promptCalls(p),
     agentsRunning: p.agents.filter(a => a.status === 'running').length,
+    waiting: waitingAt(at),
   }
 }
 
@@ -160,16 +179,21 @@ async function ownEntry($: EngineInterface, at: number, key: string, ended = fal
     latest: latest && latest !== first ? oneLine(latest, 80) : undefined,
     costUsd: s.costUsd,
     endedAt: ended ? at : undefined,
-    live: ended ? undefined : liveOf(list, s.costUsd),
+    live: ended ? undefined : liveOf(list, s.costUsd, at),
     prompts: done,
   }
 }
 
 /** Posts this session's entry to the ledger. */
+// This session's own id and whether the desktop app draws it: read once per load, posted with
+// every entry so another session's pane can link to it.
+let selfId: { sessionId: string; isDesktop: boolean } | undefined
+
 async function post($: EngineInterface, ended = false): Promise<void> {
   try {
     const at = await $.clock.now()
-    const entry = await ownEntry($, at, await keyOf($), ended)
+    selfId ??= { sessionId: await $.session.id(), isDesktop: await hasDesktop($) }
+    const entry = { ...(await ownEntry($, at, await keyOf($), ended)), ...selfId }
     await update($, posted, () => entry.prompts)
     await $.store.set(LEDGER, putEntry(await readLedger($), entry, at))
     postedAt = at
@@ -221,6 +245,29 @@ function tick($: EngineInterface): void {
   })
 }
 
+/**
+ * Switches the desktop app to another session: its resume link names the session by its own id
+ * and, for one the app already holds, brings it to the front. The pane cannot follow a `claude:`
+ * link itself (it draws only `https:` ones), so the system's opener does.
+ */
+async function openSession($: EngineInterface, sessionId: string): Promise<void> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) return
+  const url = `claude://resume?session=${sessionId}`
+  let platform: string | undefined
+  try {
+    platform = (await $.session.info()).platform
+  } catch {
+    // Unknown: macOS's opener, the desktop app's main home.
+  }
+  const argv = platform === 'windows' ? ['cmd', '/c', 'start', '', url] : platform === 'linux' || platform === 'wsl' ? ['xdg-open', url] : ['open', url]
+  try {
+    const { exitCode, stderr } = await $.process.run(argv, { timeoutMs: 10_000 })
+    if (exitCode !== 0) $.ui.toast(`Could not open that session: ${stderr.trim() || `exit ${exitCode}`}`)
+  } catch (error) {
+    $.ui.toast(`Could not open that session: ${String(error)}`)
+  }
+}
+
 /** Reads the others' entries; the pane redraws when one of them moved. */
 async function readOthers($: EngineInterface, at: number): Promise<LedgerEntry[]> {
   readAt = at
@@ -228,6 +275,16 @@ async function readOthers($: EngineInterface, at: number): Promise<LedgerEntry[]
   const others = (await readLedger($)).filter(e => e.session !== key)
   const latest = Math.max(0, ...others.map(e => e.updatedAt))
   if (latest !== (await read($, othersSeen))) await update($, othersSeen, () => latest)
+  // A session that began waiting on you: said once, here too, so it is seen from any session.
+  for (const e of others) {
+    const w = e.live?.waiting
+    if (!w || stateOf(e, at) !== 'waiting') continue
+    const id = `${e.session}@${w.since}`
+    if (announced.has(id)) continue
+    announced.add(id)
+    const what = w.kind === 'question' ? (w.tool === 'ExitPlanMode' ? 'a plan to approve' : 'a question') : `permission to use ${w.tool}`
+    $.ui.toast(`“${oneLine(e.label || 'A session', 48)}” needs your answer: ${what}`, { timeoutMs: 10_000 })
+  }
   return others
 }
 
@@ -454,6 +511,9 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
     where: p.session === key ? 'this session' : (others.find(e => e.session === p.session)?.label ?? 'another session'),
   }))
   const elsewhere = others.filter(e => stateOf(e, at) === 'running').length
+  // Sessions waiting on you, this one included: they lead the heading, in amber where it can be.
+  const needYou = [...others, mine].filter(e => stateOf(e, at) === 'waiting').length
+  const sessionsTitle = `All sessions${needYou ? ` · ${needYou} need${needYou === 1 ? 's' : ''} you` : ''}${elsewhere ? ` · ${elsewhere} working elsewhere` : ''}`
 
   if (surface !== 'terminal' && 'Svg' in ui) {
     const { Svg } = ui
@@ -497,12 +557,26 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
           </Box>
         )}
         <Box flexDirection="column" gap={1}>
-          <Text bold>
-            All sessions{elsewhere ? ` · ${elsewhere} working elsewhere` : ''}
+          <Text bold color={needYou ? NEEDS_YOU : undefined}>
+            {sessionsTitle}
           </Text>
           {(() => {
             const c = sessionsCard(W, shown, key, at)
             return <Svg key="sessions" source={c.source} alt={c.alt} width={W} height={c.height} />
+          })()}
+          {(() => {
+            // The other sessions the desktop app draws, each a button that switches to it there.
+            const { Button } = ui
+            const linked = shown.filter(e => e.session !== key && e.sessionId && e.isDesktop && stateOf(e, at) !== 'ended')
+            if (!linked.length) return null
+            return (
+              <Box key="open" flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
+                <Text dimColor>Open</Text>
+                {linked.map(e => (
+                  <Button key={`open:${e.session}`} variant={stateOf(e, at) === 'waiting' ? 'primary' : undefined} label={oneLine(e.label || 'Untitled session', 32)} onPress={() => void openSession($, e.sessionId ?? '')} />
+                ))}
+              </Box>
+            )
           })()}
           {(() => {
             const c = todayCard(W, today, hourly, new Date(at).getHours())
@@ -677,7 +751,7 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
   const peak = hourly.indexOf(Math.max(...hourly))
   const sessionsBlock = (
     <Box flexDirection="column" marginTop={1}>
-      {rule(`All sessions${elsewhere ? ` · ${elsewhere} working elsewhere` : ''}`, `today ${fmtUsd(today.usd)}`)}
+      {rule(sessionsTitle, `today ${fmtUsd(today.usd)}`)}
       {shown.map(e => {
         const l = sessionLine(e, at, e.session === key)
         const runs = lane(e, at - LANE_MS, at, laneW, l.state === 'running')
@@ -685,21 +759,21 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
           <Box key={`session:${e.session}`} flexDirection="column">
             <Text wrap="truncate-end">
               {'  '}
-              <Text color={l.state === 'running' ? 'cyan' : l.state === 'silent' ? 'yellow' : undefined} dimColor={l.state === 'ended'}>
-                {l.state === 'running' ? '●' : l.state === 'idle' ? '✓' : '○'}
+              <Text color={l.state === 'waiting' ? 'yellow' : l.state === 'running' ? 'cyan' : l.state === 'silent' ? 'yellow' : undefined} bold={l.state === 'waiting'} dimColor={l.state === 'ended'}>
+                {l.state === 'waiting' ? '!' : l.state === 'running' ? '●' : l.state === 'idle' ? '✓' : '○'}
               </Text>{' '}
-              <Text bold={l.state !== 'ended'} dimColor={l.state === 'ended'}>
+              <Text bold={l.state !== 'ended'} color={l.state === 'waiting' ? 'yellow' : undefined} dimColor={l.state === 'ended'}>
                 {fit(l.title, titleW)}
               </Text>{' '}
               <Text dimColor>▕</Text>
               {runs.map((r, i) => (
-                <Text key={`run:${i}`} color={r.kind === 'live' ? 'cyan' : r.kind === 'done' ? (e.session === key ? 'claude' : undefined) : undefined} dimColor={r.kind === 'idle'}>
+                <Text key={`run:${i}`} color={r.kind === 'live' ? (l.state === 'waiting' ? 'yellow' : 'cyan') : r.kind === 'done' ? (e.session === key ? 'claude' : undefined) : undefined} dimColor={r.kind === 'idle'}>
                   {r.text}
                 </Text>
               ))}
               <Text dimColor>▏</Text> <Text bold={l.state !== 'ended'}>{fmtUsd(e.costUsd).padStart(7)}</Text>
             </Text>
-            <Text dimColor wrap="truncate-end">
+            <Text color={l.state === 'waiting' ? 'yellow' : undefined} dimColor={l.state !== 'waiting'} wrap="truncate-end">
               {'      '}
               {l.sub}
             </Text>
@@ -1127,6 +1201,26 @@ export const register: Register = on => {
     return result
   })
 
+  // Waiting on the person: a permission check that asks a person, kept until its call ends.
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    if (verdict.decision === 'ask' && e.approver === 'person' && e.tool_use_id && !asks.has(e.tool_use_id)) {
+      asks.set(e.tool_use_id, { kind: 'permission', tool: e.tool, since: await $.clock.now() })
+    }
+    return verdict
+  }).catch(($, e, next) => next(e)) // bookkeeping only: never stand in a check's way
+
+  // A question put to the person lasts as long as its call; any wait ends with the call.
+  on('tool.call', async ($, e, next) => {
+    const id = e.tool_use_id
+    if (QUESTION_TOOLS.has(e.tool) && !asks.has(id)) asks.set(id, { kind: 'question', tool: e.tool, since: await $.clock.now() })
+    try {
+      return await next(e)
+    } finally {
+      if (asks.delete(id)) void post($)
+    }
+  }).catch(($, e, next) => next(e))
+
   // A subagent started: filed under the running prompt, nested under its parent.
   on('agent.spawn', async ($, e, next) => {
     const started = await next(e)
@@ -1163,6 +1257,8 @@ export const register: Register = on => {
         list.map(p => (p.turnId === e.turnId ? { ...p, status, endedAt: at, costAtEnd: costUsd } : p)),
       )
       await measureCompact($)
+      // A turn that ended waits on nobody, whatever a call left behind.
+      asks.clear()
     }
     await update($, now, () => at)
     await post($)
