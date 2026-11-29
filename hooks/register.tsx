@@ -178,7 +178,8 @@ async function ownEntry($: EngineInterface, at: number, key: string, ended = fal
     updatedAt: at,
     startedAt: Math.min(at, done[0]?.startedAt ?? at, list[0]?.startedAt ?? at),
     label: first ? oneLine(first, 80) : '',
-    ...(titleSeen.title ? { title: titleSeen.title } : {}),
+    ...(transcriptSeen.title ? { title: transcriptSeen.title } : {}),
+    ...(transcriptSeen.lastActiveAt ? { lastActiveAt: transcriptSeen.lastActiveAt } : {}),
     latest: latest && latest !== first ? oneLine(latest, 80) : undefined,
     costUsd: s.costUsd,
     endedAt: ended ? at : undefined,
@@ -191,37 +192,42 @@ async function ownEntry($: EngineInterface, at: number, key: string, ended = fal
 // This session's own id and whether the desktop app draws it: read once per load, posted with
 // every entry so another session's pane can link to it.
 let selfId: { sessionId: string; isDesktop: boolean } | undefined
+// What the session's own transcript says of it, read from its tail at most every 30 seconds and
+// only when it grew: the title the sidebar shows (its latest custom title), and when the
+// conversation last moved (its newest message's timestamp; a restart adds none).
+const TRANSCRIPT_EVERY_MS = 30_000
+const TRANSCRIPT_TAIL = 256 * 1024
+let transcriptSeen: { at: number; size: number; title?: string; lastActiveAt?: number } = { at: -Infinity, size: -1 }
 
-// The session's title as the sidebar shows it: the latest custom title its transcript holds, read
-// from the transcript's tail at most every 30 seconds, and only when the transcript grew.
-const TITLE_EVERY_MS = 30_000
-const TITLE_TAIL = 256 * 1024
-let titleSeen: { at: number; size: number; title?: string } = { at: -Infinity, size: -1 }
-
-async function readTitle($: EngineInterface, at: number): Promise<string | undefined> {
-  if (at - titleSeen.at < TITLE_EVERY_MS) return titleSeen.title
-  titleSeen = { ...titleSeen, at }
+async function readTranscript($: EngineInterface, at: number): Promise<{ title?: string; lastActiveAt?: number }> {
+  if (at - transcriptSeen.at < TRANSCRIPT_EVERY_MS) return transcriptSeen
+  transcriptSeen = { ...transcriptSeen, at }
   try {
     const { transcriptPath } = await $.session.info()
     const { size } = await $.fs.stat(transcriptPath)
-    if (size === titleSeen.size) return titleSeen.title
-    const offset = Math.max(0, size - TITLE_TAIL)
+    if (size === transcriptSeen.size) return transcriptSeen
+    const offset = Math.max(0, size - TRANSCRIPT_TAIL)
     const tail = (await $.fs.read(transcriptPath, { offset, length: size - offset })) as string
-    let title = titleSeen.title
+    let { title, lastActiveAt } = transcriptSeen
     for (const line of tail.split('\n')) {
-      if (!line.includes('"custom-title"')) continue
+      const isTitle = line.includes('"custom-title"')
+      if (!isTitle && !line.includes('"timestamp"')) continue
       try {
-        const row = JSON.parse(line) as { type?: string; customTitle?: string }
+        const row = JSON.parse(line) as { type?: string; customTitle?: string; timestamp?: string }
         if (row.type === 'custom-title' && row.customTitle?.trim()) title = oneLine(row.customTitle, 80)
+        if ((row.type === 'user' || row.type === 'assistant') && row.timestamp) {
+          const t = Date.parse(row.timestamp)
+          if (Number.isFinite(t)) lastActiveAt = Math.max(lastActiveAt ?? 0, t)
+        }
       } catch {
         // A row cut by the tail's start: the next one says it again.
       }
     }
-    titleSeen = { at, size, title }
+    transcriptSeen = { at, size, title, lastActiveAt }
   } catch {
     // No transcript yet, or reads refused: the first prompt names the session instead.
   }
-  return titleSeen.title
+  return transcriptSeen
 }
 
 async function post($: EngineInterface, ended = false): Promise<void> {
@@ -232,8 +238,8 @@ async function post($: EngineInterface, ended = false): Promise<void> {
     } catch {
       // Unknown for now: the entry goes without a link, and the next post asks again.
     }
-    const title = await readTitle($, at)
-    const entry = { ...(await ownEntry($, at, await keyOf($), ended)), ...selfId, ...(title ? { title } : {}) }
+    const { title, lastActiveAt } = await readTranscript($, at)
+    const entry = { ...(await ownEntry($, at, await keyOf($), ended)), ...selfId, ...(title ? { title } : {}), ...(lastActiveAt ? { lastActiveAt } : {}) }
     await update($, posted, () => entry.prompts)
     await $.store.set(LEDGER, putEntry(await readLedger($), entry, at))
     postedAt = at

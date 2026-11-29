@@ -124,6 +124,8 @@ export type LedgerEntry = {
   isDesktop?: boolean
   /** The session's title, as the desktop app's sidebar names it (its transcript's latest custom title). */
   title?: string
+  /** When the conversation last moved ($.clock.now() ms): its transcript's newest message. */
+  lastActiveAt?: number
   /** When the session last wrote it ($.clock.now() ms): a heartbeat while it is open. */
   updatedAt: number
   startedAt: number

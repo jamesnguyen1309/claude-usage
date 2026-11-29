@@ -50,20 +50,31 @@ export const GONE_MS = 10 * 60_000
 export const stateOf = (e: LedgerEntry, now: number): SessionState =>
   e.endedAt !== undefined || now - e.updatedAt > GONE_MS ? 'ended' : now - e.updatedAt > STALE_MS ? 'silent' : e.live?.waiting ? 'waiting' : e.live ? 'running' : 'idle'
 
-/** The states of a session that is open: shown in the list, however many there are. */
-const OPEN = new Set<SessionState>(['waiting', 'running', 'idle'])
+/** An idle session stays listed this long after it last moved: then it is done, not active. */
+export const IDLE_SHOWN_MS = 30 * 60_000
 
 /**
- * The sessions to list: every open one (this one always), the ones waiting on the person first
- * (they need you), then this one, then the running ones, then by latest activity. Closed and
- * unresponsive sessions drop out; their prompts still count in the totals.
+ * When a session last moved: now while it works or waits on you; else its transcript's newest
+ * message, or its newest finished prompt, whichever is later (a restart moves neither); 0 when
+ * neither says, as for a session opened and left untouched.
+ */
+export const lastActiveOf = (e: LedgerEntry, now: number): number =>
+  e.live && now - e.updatedAt <= STALE_MS ? e.updatedAt : Math.max(e.lastActiveAt ?? 0, e.prompts.at(-1)?.endedAt ?? 0)
+
+/**
+ * The sessions to list: the active ones, working, waiting on you, or idle but moved within the
+ * last half hour (this one always); the ones waiting on you first, then the most recently active.
+ * The rest drop out; their prompts still count in the totals.
  */
 export const sessionsToShow = (ledger: LedgerEntry[], mine: string, now: number): LedgerEntry[] => {
-  const rank = (e: LedgerEntry) => {
+  const isActive = (e: LedgerEntry) => {
     const s = stateOf(e, now)
-    return s === 'waiting' ? 0 : e.session === mine ? 1 : s === 'running' ? 2 : 3
+    return s === 'waiting' || s === 'running' || (s === 'idle' && now - lastActiveOf(e, now) <= IDLE_SHOWN_MS)
   }
-  return ledger.filter(e => e.session === mine || OPEN.has(stateOf(e, now))).sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt)
+  const rank = (e: LedgerEntry) => (stateOf(e, now) === 'waiting' ? 0 : 1)
+  return ledger
+    .filter(e => e.session === mine || isActive(e))
+    .sort((a, b) => rank(a) - rank(b) || lastActiveOf(b, now) - lastActiveOf(a, now))
 }
 
 /** Every session's prompts: the others' from the ledger, this one's from its own live list. */

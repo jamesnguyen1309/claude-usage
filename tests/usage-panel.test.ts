@@ -682,25 +682,29 @@ test('this session counts as waiting once a permission prompt has asked you for 
   expect(await sessionsAlt()).toMatch(/This session · Ship it \(needs your answer\): Needs your answer: permission to use Bash · waiting 5s/)
 })
 
-test('all sessions lists every open session, however many, and none closed or silent', async ($, on) => {
+test('all sessions lists the active ones, however many, most recent first, and none done or closed', async ($, on) => {
   const start = Date.parse('2026-10-18T10:00:00Z')
   mock.clock(on, { now: start })
-  const open = Array.from({ length: 8 }, (_, i) => ({
-    session: `open${i}`, updatedAt: start - 30_000, startedAt: start - 60 * 60_000, label: `Open session ${i + 1}`, costUsd: 0.1, prompts: [],
+  // Eight idle sessions that moved in the last half hour, the first most recently.
+  const active = Array.from({ length: 8 }, (_, i) => ({
+    session: `open${i}`, updatedAt: start - 30_000, startedAt: start - 60 * 60_000, lastActiveAt: start - (i + 1) * 60_000,
+    label: `Active session ${i + 1}`, costUsd: 0.1, prompts: [],
   }))
   mock.store(on, {
     'global-ledger': [
-      ...open,
+      ...active.reverse(),
+      // Open but done: idle for two hours, its process still running.
+      { session: 'done', updatedAt: start - 30_000, startedAt: start - 3 * 60 * 60_000, lastActiveAt: start - 2 * 60 * 60_000, label: 'Done session', costUsd: 0.2, prompts: [] },
       { session: 'closed', updatedAt: start - 60_000, endedAt: start - 60_000, startedAt: start - 90 * 60_000, label: 'Closed session', costUsd: 0.4, prompts: [] },
       { session: 'silent', updatedAt: start - 5 * 60_000, startedAt: start - 90 * 60_000, label: 'Silent session', costUsd: 0.3, prompts: [] },
     ],
   } as never)
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
-  const sessions = (await svgProps(desk, /^Sessions: /))?.alt ?? ''
-  // This session and all eight open ones; the closed and the silent one drop out.
-  expect(sessions.split('; ')).toHaveLength(9)
-  expect(sessions).toMatch(/Open session 8 \(idle\)/)
-  expect(sessions).not.toMatch(/Closed session|Silent session/)
+  const rows = ((await svgProps(desk, /^Sessions: /))?.alt ?? '').replace(/^Sessions: /, '').split('; ')
+  // This session and the eight active ones, the most recently active first.
+  expect(rows).toHaveLength(9)
+  expect(rows.filter(r => r.startsWith('Active')).map(r => r.split(' (')[0])).toEqual(Array.from({ length: 8 }, (_, i) => `Active session ${i + 1}`))
+  expect(rows.join('; ')).not.toMatch(/Done session|Closed session|Silent session/)
   await desk.unmount()
 })
 
@@ -709,7 +713,7 @@ test('sessions are named by their sidebar title, read from the transcript, not t
   mock.clock(on, { now: start })
   mock.store(on, {
     'global-ledger': [
-      { session: 'vault', updatedAt: start, startedAt: start - 60 * 60_000, label: 'lets create a app, its like a small profile page', title: 'Couple vault app', costUsd: 0.4, prompts: [] },
+      { session: 'vault', updatedAt: start, startedAt: start - 60 * 60_000, label: 'lets create a app, its like a small profile page', title: 'Couple vault app', lastActiveAt: start - 60_000, costUsd: 0.4, prompts: [] },
     ],
   } as never)
   // This session's transcript: rows, then the title the app gave it.

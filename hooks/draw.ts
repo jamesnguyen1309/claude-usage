@@ -2,7 +2,7 @@
 // Pure functions of the mod's state; each returns markup and its height in CSS pixels.
 import type { Burn } from './burn'
 import type { LimitEstimate, SessionState, Totals } from './global'
-import { stateOf } from './global'
+import { lastActiveOf, stateOf } from './global'
 import type { AgentRun, LedgerEntry, ModelUse, PromptRun, RunStatus, SessionFigures, Tokens } from '../types'
 
 // ---- shared ---------------------------------------------------------------------
@@ -701,7 +701,7 @@ export function sessionLine(e: LedgerEntry, now: number, isMine: boolean): { tit
     const agents = l.agentsRunning ? ` · ${l.agentsRunning} subagent${l.agentsRunning === 1 ? '' : 's'} running` : ''
     return { title, sub: `“${l.text || '(no text)'}” · ${fmtTime(now - l.startedAt)} · ≈${fmtUsd(l.usd)} · ${fmtTokens(l.tokens)} tokens${agents}`, state }
   }
-  const since = state === 'ended' && e.endedAt !== undefined ? e.endedAt : (e.prompts.at(-1)?.endedAt ?? e.updatedAt)
+  const since = state === 'ended' && e.endedAt !== undefined ? e.endedAt : lastActiveOf(e, now) || e.updatedAt
   const last = e.latest ? ` · last “${e.latest}”` : ''
   return { title, sub: `${STATE_LABEL[state]} ${fmtUntil(now - since)}${last}`, state }
 }
