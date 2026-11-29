@@ -78,14 +78,14 @@ test('the prompt totals tokens over the main loop and its subagents, by model', 
   // 21,500 on main + 2 × 150 in the subagent
   const term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
   expect(await term.find({ type: 'Text', text: /Tokens 22k/ })).toBeDefined()
-  expect(await term.find({ type: 'Text', text: /Opus 5\.5 claude-opus-5-5 · main · 1 calls · 22k tok/ })).toBeDefined()
-  expect(await term.find({ type: 'Text', text: /Haiku 5\.5 claude-haiku-5-5 · 1 subagent · 2 calls · 300 tok/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /Opus 5\.5 +[█░]+ +\d+% 22k tok/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /Haiku 5\.5 +[█░]+ +\d+% 300 tok/ })).toBeDefined()
   await term.unmount()
 
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
   const card = await svgProps(desk, /^Working on: Count my tokens/)
-  expect(card?.alt).toMatch(/22k tokens \(in 1k, out 600, cache read 20k, cache write 0\)/)
-  expect(card?.alt).toMatch(/Opus 5\.5 \(claude-opus-5-5\) main 22k; Haiku 5\.5 \(claude-haiku-5-5\) 1 subagent 300/)
+  expect(card?.alt).toMatch(/22k tokens, \d+% cache hit\./)
+  expect(card?.alt).toMatch(/Models: Opus 5\.5 22k; Haiku 5\.5 300\./)
   expect(card?.source).toMatch(/^<svg /)
   // The count and its label share one <text>, so a wide number never runs into "tokens".
   expect(card?.source).toMatch(/<text [^>]*><tspan [^>]*>22k<\/tspan><tspan dx="7"[^>]*>tokens<\/tspan><\/text>/)
@@ -120,7 +120,7 @@ test('the band above the prompt shows the prompt’s tokens and model id', async
   await desk.unmount()
 })
 
-test('the statistics show when tokens reload and every model and tool call', async ($, on) => {
+test('the session card shows when tokens reload, the cost and the prompts sent', async ($, on) => {
   const start = Date.parse('2026-10-18T10:00:00Z')
   mock.clock(on, { now: start })
   mock.store(on)
@@ -173,7 +173,7 @@ test('the statistics show when tokens reload and every model and tool call', asy
   // The 5-hour window resets first: 2h 14m away. 2 main calls + 2 subagent calls; a tool per main call.
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
   const tiles = await svgProps(desk, /^Tokens reload in /)
-  expect(tiles?.alt).toMatch(/^Tokens reload in 2h 14m \(5-hour · \d\d:\d\d\), Model calls 4, Tool calls 2, Prompts sent 2, Session cost \$1\.25/)
+  expect(tiles?.alt).toMatch(/^Tokens reload in 2h 14m \(5-hour · \d\d:\d\d\), Prompts sent 2, Session cost \$1\.25/)
   // The rate limits are the account's: they moved to All sessions, beside their burn rate.
   expect(tiles?.alt).not.toMatch(/7-day limit/)
   expect((await svgProps(desk, /^7-day limit: 40% used/))).toBeDefined()
@@ -186,7 +186,7 @@ test('the statistics show when tokens reload and every model and tool call', asy
 
   const term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
   expect(await term.find({ type: 'Text', text: /^  Tokens reload in 2h 14m · 5-hour limit · \d\d:\d\d$/ })).toBeDefined()
-  expect(await term.find({ type: 'Text', text: /^  4 model calls · 2 tool calls · 2 prompts$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^── This session ─+ \$1\.25 · 2 prompts ──$/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /This conversation/ })).toBeUndefined()
   await term.unmount()
 })
@@ -207,7 +207,7 @@ test('the burn rate reads each window’s pace and forecasts where it ends', asy
     } as never)
   const burn = async (surface: 'desktop' | 'terminal') => {
     const ui = await $.ui.mount({ ...PANE, surface, props: paneProps })
-    const found = surface === 'desktop' ? (await svgProps(ui, /^5-hour limit: /))?.alt : (await ui.find({ type: 'Text', text: /^  5-hour +(\d|measuring)/ }))?.text
+    const found = surface === 'desktop' ? (await svgProps(ui, /^5-hour limit: /))?.alt : (await ui.find({ type: 'Text', text: /(\/hour|measuring…) · / }))?.text
     await ui.unmount()
     return found
   }
@@ -335,9 +335,9 @@ test('the band counts down the cache, and a prompt that rewrote it says what tha
   // The next prompt, 6 minutes on, wrote the whole conversation again.
   await run('Now fix the bug', { read: 0, write: 180_000, usd: 0.5 })
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
-  const note = (await pane.find({ type: 'Text', text: /^ {2}Cache rewritten/ }))?.text
+  const note = (await pane.find({ type: 'Text', text: /^ {4}Cache rewritten/ }))?.text
   // 180k written at 1.25 against 50 in + 2,500 for 500 out: nearly all of the $0.50.
-  expect(note).toMatch(/^ {2}Cache rewritten after 6m 00s idle \(the cache lasts 5m\): 180k tokens, ≈\$0\.494 of this prompt$/)
+  expect(note).toMatch(/^ {4}Cache rewritten after 6m 00s idle \(the cache lasts 5m\): 180k tokens, ≈\$0\.494 of this prompt$/)
   await pane.unmount()
   const card = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
   expect((await svgProps(card, /^Last prompt: Now fix the bug/))?.alt).toMatch(/Cache rewritten after 6m 00s idle/)
@@ -382,14 +382,14 @@ test('the statistics forecast how many prompts until auto-compact', async ($, on
   for (const read of [40_000, 60_000, 80_000]) await run('Grow', { read, write: 0, usd: 0.01 })
 
   const term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
-  expect(await term.find({ type: 'Text', text: /^ {2}~5 prompts until auto-compact · \+20k per prompt$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /· ~5 prompts to auto-compact \(\+20k each\)$/ })).toBeDefined()
   await term.unmount()
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
-  expect((await svgProps(desk, /Model calls/))?.alt).toMatch(/Auto-compact in ~5 prompts \(\+20k per prompt\)/)
+  expect((await svgProps(desk, /Session cost/))?.alt).toMatch(/Auto-compact in ~5 prompts \(\+20k per prompt\)/)
   await desk.unmount()
 })
 
-test('the costliest prompts are listed, costliest first', async ($, on) => {
+test('the costliest prompts are listed, costliest first, this session’s among every session’s', async ($, on) => {
   const { run } = prompts($, on)
   await run('Cheap question', { read: 1000, write: 0, usd: 0.02 })
   await run('Refactor the whole app', { read: 1000, write: 0, usd: 1.4 })
@@ -402,7 +402,7 @@ test('the costliest prompts are listed, costliest first', async ($, on) => {
   expect(lines[2]).toMatch(/^ {2}3\. \$0\.020 “Cheap question”/)
   await term.unmount()
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
-  expect((await svgProps(desk, /^Costliest prompts: /))?.alt).toMatch(/^Costliest prompts: 1\. Refactor the whole app \$1\.40, .*; 2\. Write the tests \$0\.350, .*; 3\. Cheap question \$0\.020/)
+  expect((await svgProps(desk, /^Costliest prompts, all sessions: /))?.alt).toMatch(/^Costliest prompts, all sessions: 1\. Refactor the whole app \$1\.40, .*; 2\. Write the tests \$0\.350, .*; 3\. Cheap question \$0\.020/)
   await desk.unmount()
 })
 
@@ -464,13 +464,13 @@ test('in the terminal the band is a framed bar that unfolds the full report', as
   const folded = await bandText(bar)
   expect(folded).toMatch(/Opus 5\.5/)
   expect(folded).toMatch(/Cost.*\$1\.25.*context.*25%.*5-hour.*42%/)
-  expect(folded).not.toMatch(/Statistics/)
+  expect(folded).not.toMatch(/This session/)
 
   await bar.press({ key: 'usage-toggle' })
   await bar.unmount()
   bar = await $.ui.mount({ ...BAND, surface: 'terminal', props: bandProps })
   const open = await bandText(bar)
-  expect(open).toMatch(/Statistics/)
+  expect(open).toMatch(/This session/)
   expect(open).toMatch(/This prompt/)
   await bar.unmount()
 })
@@ -543,7 +543,7 @@ test('all sessions: the others’ work shows live, and each limit estimates what
 
   const term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
   expect(await term.find({ type: 'Text', text: /Deploy staging/ })).toBeDefined()
-  expect(await term.find({ type: 'Text', text: /Left · 1% ≈ \$0\.200: ≈\$15\.00/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /left ≈\$15\.00 · 1\.8M tok · ~30 prompts · 1% ≈ \$0\.200/ })).toBeDefined()
   await term.unmount()
 })
 
@@ -577,4 +577,30 @@ test('a background subagent’s turn is not a prompt, and its hand-back reads as
   expect(await term.find({ type: 'Text', text: /“Subagent hand-back”/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /agent-message/ })).toBeUndefined()
   await term.unmount()
+})
+
+test('a 7-day pace is not forecast from under 3 hours of readings', async ($, on) => {
+  const start = Date.parse('2026-10-18T10:00:00Z')
+  const clock = mock.clock(on, { now: start })
+  mock.store(on)
+  on('session.measure', async () => ({ changed: [] }) as never)
+  let toasts = 0
+  on('ui.toast', async () => {
+    toasts++
+    return { value: undefined } as never
+  })
+  const measure = (pct: number) =>
+    $.session.measure({
+      context: { tokens: 1000, window: 200_000, percent: 1 },
+      rateLimits: [{ kind: 'seven_day', percentUsed: pct, resetsAt: '2026-10-22T09:00:00Z' }],
+      changed: ['rateLimits'],
+    } as never)
+  // A point in half an hour would run it out in days: too soon to say.
+  await measure(20)
+  await clock.advance(30 * 60_000)
+  await measure(21)
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
+  expect((await svgProps(desk, /^7-day limit: /))?.alt).toMatch(/measuring…/)
+  await desk.unmount()
+  expect(toasts).toBe(0)
 })

@@ -7,18 +7,18 @@ const MIN = 60_000
 const HOUR = 60 * MIN
 
 /** How long each window runs, and how far back its pace is read. */
-const WINDOW: Record<string, { length: number; lookback: number; per: number; perLabel: string }> = {
-  five_hour: { length: 5 * HOUR, lookback: HOUR, per: HOUR, perLabel: 'hour' },
-  seven_day: { length: 7 * 24 * HOUR, lookback: 24 * HOUR, per: 24 * HOUR, perLabel: 'day' },
+// `minSpan`: a pace read over less is too coarse to forecast from (the limits move a point at a
+// time, and a 7-day point can tick in minutes then sit for hours).
+const WINDOW: Record<string, { length: number; lookback: number; per: number; perLabel: string; minSpan: number }> = {
+  five_hour: { length: 5 * HOUR, lookback: HOUR, per: HOUR, perLabel: 'hour', minSpan: 10 * MIN },
+  seven_day: { length: 7 * 24 * HOUR, lookback: 24 * HOUR, per: 24 * HOUR, perLabel: 'day', minSpan: 3 * HOUR },
 }
-const DEFAULT_WINDOW = { length: 5 * HOUR, lookback: HOUR, per: HOUR, perLabel: 'hour' }
+const DEFAULT_WINDOW = { length: 5 * HOUR, lookback: HOUR, per: HOUR, perLabel: 'hour', minSpan: 10 * MIN }
 export const windowOf = (kind: string) => WINDOW[kind] ?? DEFAULT_WINDOW
 
 /** Readings older than this are dropped: past the longest window. */
 const KEEP_MS = 8 * 24 * HOUR
 const KEEP_COUNT = 3000
-/** A pace read over less than this is too coarse to forecast from (the limits move a point at a time). */
-const MIN_SPAN = 10 * MIN
 
 /** Adds the readings that moved since the last one of their kind; drops the stale. */
 export const addSamples = (list: BurnSample[], limits: RateLimit[], at: number): BurnSample[] => {
@@ -66,7 +66,7 @@ export function burnOf(limit: RateLimit, samples: BurnSample[], now: number): Bu
   // The pace: from the last reading at or before the lookback (else the first), to now. Idle
   // time counts, so a quiet stretch slows it.
   const from = mine.findLast(s => s.at <= now - w.lookback) ?? mine[0]
-  if (!from || now - from.at < MIN_SPAN) return { ...base, forecast: { kind: 'measuring' } }
+  if (!from || now - from.at < w.minSpan) return { ...base, forecast: { kind: 'measuring' } }
   const perMs = Math.max(0, limit.percentUsed - from.pct) / (now - from.at)
   const rate = perMs * w.per
   // Flat: idle only once flat for the whole lookback; before that, a point may just not have ticked.

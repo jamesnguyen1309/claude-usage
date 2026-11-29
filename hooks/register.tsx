@@ -2,9 +2,10 @@ import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, Register, RenderSurface, SessionUsage, TurnUsage } from 'claude-code'
 
 import { addSamples, burnOf } from './burn'
-import { costliest, isRewrite, lastCallOf, learnTtl, promptsUntil, rewriteUsd, warmFor } from './cache'
-import { costliestEvery, dayStart, everyPrompt, limitEstimate, putEntry, sessionsToShow, stateOf, totalsOf, upsertPrompts } from './global'
-import type { AgentRun, BurnSample, CacheTtl, CompactPoint, ConversationTotals, LedgerEntry, LedgerPrompt, LiveRun, ModelUse, PromptRow, PromptRun, RateLimit, RunStatus, SessionFigures, Tokens } from '../types'
+import { isRewrite, lastCallOf, learnTtl, promptsUntil, rewriteUsd, warmFor } from './cache'
+import { fit, gauge, lane, ruleParts, share, spark, windowSpark } from './text'
+import { costliestEvery, dayStart, everyPrompt, hourlyUsd, limitEstimate, putEntry, sessionsToShow, stateOf, totalsOf, upsertPrompts } from './global'
+import type { AgentRun, BurnSample, CacheTtl, CompactPoint, LedgerEntry, LedgerPrompt, LiveRun, ModelUse, PromptRow, PromptRun, RateLimit, RunStatus, SessionFigures, Tokens } from '../types'
 import {
   agentRow,
   bandRow,
@@ -16,17 +17,17 @@ import {
   fmtTokens,
   fmtUntil,
   fmtUsd,
+  LANE_MS,
   limitName,
   mainModelOf,
   modelName,
   nextReset,
-  PARTS,
   modelColor,
   promptCard,
   sessionLine,
   sessionsCard,
   sessionTiles,
-  todayTiles,
+  todayCard,
   topCard,
   total,
   whereOf,
@@ -43,7 +44,6 @@ const session = atom({ plugin: 'usage-panel', key: 'session' } as const, {
   rateLimits: [],
 })
 const rows = atom({ plugin: 'usage-panel', key: 'rows' } as const, [])
-const totals = atom({ plugin: 'usage-panel', key: 'totals' } as const, null as ConversationTotals | null)
 
 // Rate-limit readings, in the store: the limits are the account's, so their history spans sessions.
 const SAMPLES = 'burn-samples'
@@ -267,13 +267,6 @@ const sum = (a: Tokens, b: Tokens): Tokens => ({
 /** The prompt's tokens: its main loop and every subagent. */
 const promptTokens = (p: PromptRun): Tokens => p.agents.reduce((t, a) => sum(t, a.tokens), p.tokens)
 
-// The conversation's totals before this mod counted them itself: what its prompts hold.
-const seedTotals = (list: PromptRun[]): ConversationTotals => ({
-  modelCalls: list.reduce((n, p) => n + p.calls + p.agents.reduce((m, a) => m + a.calls, 0), 0),
-  toolCalls: list.reduce((n, p) => n + p.tools + p.agents.reduce((m, a) => m + a.tools, 0), 0),
-  tokens: list.reduce((t, p) => sum(t, promptTokens(p)), zero()),
-})
-
 // Credits one model call to its model in the prompt's breakdown.
 const useModel = (models: ModelUse[], model: string, usage: TurnUsage | null, agentId?: string): ModelUse[] => {
   if (!model) return models
@@ -404,7 +397,6 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
   const s = await read($, session)
   const promptRows = await read($, rows)
   const samples = await readSamples($)
-  const convo = (await read($, totals)) ?? seedTotals(list)
   // `now` subscribes the pane to the ticker; the clock itself is what the burn rate reads against.
   const at = Math.max(await read($, now), await $.clock.now(), ...list.map(p => p.startedAt), 0)
 
@@ -434,7 +426,6 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
   const comp = await read($, compact)
   const growth = comp && s.contextTokens !== undefined ? promptsUntil(list, s.contextTokens, comp.tokens) : undefined
   const forecast = growth && comp ? { ...growth, isAuto: comp.isAuto } : undefined
-  const top = costliest(list, costOf, TOP).map(r => ({ ...r, tokens: total(promptTokens(r.p)) }))
 
   const latest = list.at(-1)
   // The prompt card and subagents show the latest prompt.
@@ -451,6 +442,7 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
   const every = everyPrompt(others, key, [...mine.prompts, ...running])
   const shown = sessionsToShow([...others, mine], key, at, 6)
   const today = totalsOf(every, dayStart(at), at)
+  const hourly = hourlyUsd(every, dayStart(at), at)
   const limits = s.rateLimits.map(r => {
     const b = burnOf(r, samples, at)
     return { r, b, est: limitEstimate(b, every, at) }
@@ -466,7 +458,7 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
   if (surface !== 'terminal' && 'Svg' in ui) {
     const { Svg } = ui
     const W = Math.max(260, Math.min(900, (bodyColumns || 48) * 8 - 8))
-    const tiles = sessionTiles(W, s, { now: at, prompts: promptRows.length, calls: convo, compact: forecast })
+    const tiles = sessionTiles(W, s, { now: at, prompts: promptRows.length, compact: forecast })
     const card = focus
       ? promptCard(W, focus, promptTokens(focus), {
           costUsd: costOf(focus),
@@ -476,7 +468,6 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
           note: rewriteNote(focus, costOf(focus)),
         })
       : null
-    const topDrawn = top.length >= 2 ? topCard(W, top, at) : null
     return (
       <Box flexDirection="column" gap={1}>
         <Svg key="tiles" source={tiles.source} alt={tiles.alt} width={W} height={tiles.height} />
@@ -505,12 +496,6 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
             })}
           </Box>
         )}
-        {topDrawn && (
-          <Box flexDirection="column">
-            <Text bold>Costliest prompts</Text>
-            <Svg key="top" source={topDrawn.source} alt={topDrawn.alt} width={W} height={topDrawn.height} />
-          </Box>
-        )}
         <Box flexDirection="column" gap={1}>
           <Text bold>
             All sessions{elsewhere ? ` · ${elsewhere} working elsewhere` : ''}
@@ -520,7 +505,7 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
             return <Svg key="sessions" source={c.source} alt={c.alt} width={W} height={c.height} />
           })()}
           {(() => {
-            const c = todayTiles(W, today)
+            const c = todayCard(W, today, hourly, new Date(at).getHours())
             return <Svg key="today" source={c.source} alt={c.alt} width={W} height={c.height} />
           })()}
           {limits.length > 0 && <Text bold>Burn rate</Text>}
@@ -556,21 +541,35 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
     )
   }
 
-  // Terminal (and the editor and phone): the same content as text.
-  const cols = Math.max(30, bodyColumns || 60)
-  const barW = Math.max(8, Math.min(24, cols - 30))
+  // Terminal (and the editor and phone): the same content as text, drawn in characters.
+  const cols = Math.max(40, bodyColumns || 60)
   const ctxPct = s.contextPercent ?? (s.contextTokens && s.contextWindow ? (s.contextTokens / s.contextWindow) * 100 : undefined)
   const t = focus ? promptTokens(focus) : zero()
   const reload = nextReset(s, at)
-  const resetOf = (iso?: string) => {
-    const ms = iso ? Date.parse(iso) : NaN
-    return Number.isFinite(ms) ? ` · resets ${fmtResetAt(ms, at)}` : ''
-  }
   const hit = cacheHit(t)
+  const gaugeW = Math.max(10, Math.min(24, cols - 50))
 
-  return (
+  // A section's rule: the title in bold on a line in the accent, a figure at the right end.
+  const rule = (title: string, right?: string) => {
+    const r = ruleParts(title, cols, right)
+    return (
+      <Text key={`rule:${title}`} wrap="truncate-end">
+        <Text color="claude">{r.lead}</Text>
+        <Text bold>{r.title}</Text>
+        <Text color="claude" dimColor>
+          {r.fill}
+        </Text>
+        <Text bold>{r.right}</Text>
+      </Text>
+    )
+  }
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`
+
+  // This session's figures.
+  const ctx = ctxPct !== undefined ? gauge(ctxPct, gaugeW) : undefined
+  const sessionBlock = (
     <Box flexDirection="column">
-      <Text bold>Statistics</Text>
+      {rule('This session', `${fmtUsd(s.costUsd)} · ${plural(promptRows.length, 'prompt')}`)}
       {reload && (
         <Text wrap="truncate-end">
           {'  '}Tokens reload in <Text bold color="claude">{fmtUntil(reload.at - at)}</Text>
@@ -580,192 +579,260 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
           </Text>
         </Text>
       )}
-      <Text wrap="truncate-end">
-        {'  '}
-        <Text bold>{convo.modelCalls}</Text> model calls · <Text bold>{convo.toolCalls}</Text> tool calls ·{' '}
-        <Text bold>{promptRows.length}</Text> prompts
-      </Text>
-      <Text>
-        {'  '}Cost <Text bold>{fmtUsd(s.costUsd)}</Text>
-      </Text>
-      {ctxPct !== undefined && (
+      {ctx && ctxPct !== undefined && (
         <Text wrap="truncate-end">
-          {'  '}Context <Text color={pctColor(ctxPct)}>{bar(ctxPct, barW)}</Text> {Math.round(ctxPct)}%
-          <Text dimColor>{s.contextTokens !== undefined ? ` · ${fmtTokens(s.contextTokens)} / ${fmtTokens(s.contextWindow)}` : ''}</Text>
+          {'  '}Context <Text color={pctColor(ctxPct)}>{ctx.on}</Text>
+          <Text dimColor>{ctx.off}</Text> <Text bold>{Math.round(ctxPct)}%</Text>
+          <Text dimColor>
+            {s.contextTokens !== undefined ? ` · ${fmtTokens(s.contextTokens)} / ${fmtTokens(s.contextWindow)}` : ''}
+            {forecast ? ' · ' : ''}
+          </Text>
+          {forecast && (
+            <Text color={forecast.prompts <= 2 ? 'yellow' : undefined} dimColor={forecast.prompts > 2}>
+              ~{plural(forecast.prompts, 'prompt')} to {forecast.isAuto ? 'auto-compact' : 'full'} (+{fmtTokens(forecast.perPrompt)} each)
+            </Text>
+          )}
         </Text>
       )}
-      {forecast && (
-        <Text wrap="truncate-end">
-          {'  '}
-          <Text bold color={forecast.prompts <= 2 ? 'yellow' : undefined}>
-            ~{forecast.prompts} prompt{forecast.prompts === 1 ? '' : 's'}
-          </Text>{' '}
-          until {forecast.isAuto ? 'auto-compact' : 'the context is full'}
-          <Text dimColor> · +{fmtTokens(forecast.perPrompt)} per prompt</Text>
-        </Text>
-      )}
+    </Box>
+  )
 
-      <Box marginTop={1} flexDirection="column">
-        <Text bold>This prompt</Text>
-        {focus ? (
-          <Box flexDirection="column">
-            <Text wrap="truncate-end">
-              <Text color={COLOR[focus.status]}>{GLYPH[focus.status]}</Text> “{oneLine(focus.text, cols - 6) || '(no text)'}”
+  // The prompt in progress (or the last one): its tokens, each model's share, its subagents as a tree.
+  const promptTotal = total(t)
+  const nameW = Math.max(10, ...(focus?.models ?? []).map(m => modelName(m.model).length + 1))
+  const shareW = Math.max(6, Math.min(16, cols - 70))
+  const promptBlock = (
+    <Box flexDirection="column" marginTop={1}>
+      {rule('This prompt', focus ? `≈${fmtUsd(costOf(focus))} · ${fmtTime(elapsed(focus))}` : undefined)}
+      {focus ? (
+        <Box flexDirection="column">
+          <Text wrap="truncate-end">
+            {'  '}
+            <Text color={COLOR[focus.status]}>{GLYPH[focus.status]}</Text> <Text bold>“{oneLine(focus.text, cols - 8) || '(no text)'}”</Text>
+          </Text>
+          <Text wrap="truncate-end">
+            {'    '}Tokens <Text bold>{fmtTokens(promptTotal)}</Text>
+            <Text dimColor>{hit === undefined ? '' : ` · ${Math.round(hit)}% cache hit`}</Text>
+          </Text>
+          {focus.cacheRewrite && (
+            <Text color="yellow" wrap="wrap">
+              {'    '}
+              {rewriteNote(focus, costOf(focus))}
             </Text>
-            <Text dimColor wrap="truncate-end">
-              {'  '}≈{fmtUsd(costOf(focus))} · {fmtTime(elapsed(focus))} · {calls(focus)} calls · {tools(focus)} tools
-            </Text>
-            <Text wrap="truncate-end">
-              {'  '}Tokens <Text bold>{fmtTokens(total(t))}</Text>
-              <Text dimColor> · {PARTS.map(p => `${p.label} ${fmtTokens(t[p.key])}`).join(' · ')}</Text>
-            </Text>
-            <Text dimColor wrap="truncate-end">
-              {'  '}cache hit {hit === undefined ? '—' : `${Math.round(hit)}%`} · {calls(focus) ? fmtTokens(total(t) / calls(focus)) : '—'} per call
-            </Text>
-            {focus.cacheRewrite && (
-              <Text color="yellow" wrap="wrap">
-                {'  '}
-                {rewriteNote(focus, costOf(focus))}
-              </Text>
-            )}
-            <Text>{'  '}Models</Text>
-            {focus.models.length ? (
-              focus.models.map(m => (
+          )}
+          {focus.models.length ? (
+            focus.models.map(m => {
+              const frac = promptTotal ? total(m.tokens) / promptTotal : 0
+              const b = share(frac, shareW)
+              return (
                 <Text key={m.model} wrap="truncate-end">
                   {'    '}
-                  <Text bold>{modelName(m.model)}</Text>
+                  <Text bold>{modelName(m.model).padEnd(nameW)}</Text>
+                  <Text color={modelColor(m.model)}>{b.on}</Text>
+                  <Text dimColor>{b.off}</Text> {String(Math.round(frac * 100)).padStart(3)}%{' '}
                   <Text dimColor>
-                    {' '}
-                    {m.model} · {whereOf(m)} · {m.mainCalls + m.agentCalls} calls · {fmtTokens(total(m.tokens))} tok
+                    {fmtTokens(total(m.tokens))} tok
                   </Text>
                 </Text>
-              ))
-            ) : (
-              <Text dimColor>{'    '}waiting for the first model call…</Text>
-            )}
-            {agents.length > 0 && <Text>{'  '}Subagents · {agents.length}</Text>}
-            {agents.map(({ a, depth }) => (
-              <Box key={a.id} flexDirection="column">
-                <Text wrap="truncate-end">
-                  {'    '}
-                  {'  '.repeat(depth)}
-                  <Text color={COLOR[a.status]}>{GLYPH[a.status]}</Text> <Text bold>{a.description || a.type}</Text>
-                  <Text dimColor> · {a.type}</Text>
-                </Text>
-                <Text dimColor wrap="truncate-end">
-                  {'      '}
-                  {'  '.repeat(depth)}
-                  {modelName(a.model)} · {fmtTime(elapsed(a))} · {a.calls} calls · {a.tools} tools · {fmtTokens(total(a.tokens))} tok
-                </Text>
-              </Box>
-            ))}
-          </Box>
-        ) : (
-          <Text dimColor>{'  '}Send a prompt to see its tokens, models and subagents.</Text>
-        )}
-      </Box>
-      {top.length >= 2 && (
-        <Box marginTop={1} flexDirection="column">
-          <Text bold>Costliest prompts</Text>
-          {top.map(({ p, usd, tokens }, i) => (
-            <Text key={`top:${p.turnId}`} wrap="truncate-end">
-              {'  '}
-              {i + 1}. <Text bold>{fmtUsd(usd).padStart(6)}</Text> “{oneLine(p.text, cols - 30) || '(no text)'}”
-              <Text dimColor> · {fmtTokens(tokens)} tok · {fmtTime(elapsed(p))}</Text>
+              )
+            })
+          ) : (
+            <Text dimColor>{'    '}waiting for the first model call…</Text>
+          )}
+          {agents.length > 0 && (
+            <Text wrap="truncate-end">
+              {'    '}Subagents · {agents.length}
+              <Text dimColor>{focus.agents.some(a => a.status === 'running') ? ` (${focus.agents.filter(a => a.status === 'running').length} running)` : ''}</Text>
             </Text>
-          ))}
-        </Box>
-      )}
-      <Box marginTop={1} flexDirection="column">
-        <Text bold>
-          All sessions{elsewhere ? ` · ${elsewhere} working elsewhere` : ''}
-        </Text>
-        {shown.map(e => {
-          const l = sessionLine(e, at, e.session === key)
-          return (
-            <Box key={`session:${e.session}`} flexDirection="column">
-              <Text wrap="truncate-end">
-                {'  '}
-                <Text color={l.state === 'running' ? 'cyan' : l.state === 'silent' ? 'yellow' : undefined} dimColor={l.state === 'ended'}>
-                  {l.state === 'running' ? '●' : l.state === 'idle' ? '✓' : '○'}
-                </Text>{' '}
-                <Text bold>{l.title}</Text>
-              </Text>
-              <Text dimColor wrap="truncate-end">
-                {'    '}
-                {l.sub}
-              </Text>
-            </Box>
-          )
-        })}
-        <Text wrap="truncate-end">
-          {'  '}Today <Text bold>{fmtUsd(today.usd)}</Text>
-          <Text dimColor>
-            {' '}
-            · {fmtTokens(today.tokens)} tokens · {today.prompts} prompts · {today.sessions} sessions
-          </Text>
-        </Text>
-      </Box>
-      {limits.length > 0 && (
-        <Box marginTop={1} flexDirection="column">
-          <Text bold>Limits · all sessions</Text>
-          {limits.map(({ r, est }) => (
-            <Box key={`limit:${r.kind}`} flexDirection="column">
-              <Text wrap="truncate-end">
-                {'  '}
-                {(LIMIT_NAME[r.kind] ?? r.kind).padEnd(7)} <Text color={pctColor(r.percentUsed)}>{bar(r.percentUsed, barW)}</Text> {Math.round(r.percentUsed)}%
-                <Text dimColor>{resetOf(r.resetsAt)}</Text>
-              </Text>
-              {estimateLines(est, at).map(l => (
-                <Text key={l.label} wrap="truncate-end">
-                  {'          '}
-                  <Text dimColor>{l.label}: </Text>
-                  <Text color={l.color ? pctColor(r.percentUsed) : undefined}>{l.value}</Text>
-                </Text>
-              ))}
-            </Box>
-          ))}
-        </Box>
-      )}
-      {topEvery.length >= 2 && (
-        <Box marginTop={1} flexDirection="column">
-          <Text bold>Costliest prompts · all sessions, 7 days</Text>
-          {topEvery.map(({ p, usd, tokens, where }, i) => (
-            <Text key={`top-every:${p.session}:${p.id}`} wrap="truncate-end">
-              {'  '}
-              {i + 1}. <Text bold>{fmtUsd(usd).padStart(6)}</Text> “{oneLine(p.text, cols - 40) || '(no text)'}”
-              <Text dimColor>
-                {' '}
-                · {fmtTokens(tokens)} tok · {where}
-              </Text>
-            </Text>
-          ))}
-        </Box>
-      )}
-      {limits.length > 0 && (
-        <Box marginTop={1} flexDirection="column">
-          <Text bold>Burn rate</Text>
-          {limits.map(({ r, b }) => {
-            const f = b.forecast
-            const pace = b.rate === undefined ? 'measuring…' : `${b.rate >= 10 ? Math.round(b.rate) : b.rate.toFixed(1)}%/${b.perLabel}`
-            const reset = b.resetAt !== undefined ? fmtResetAt(b.resetAt, at) : ''
-            const [line, color] =
-              f.kind === 'measuring'
-                ? ['shows once the window has moved', undefined]
-                : f.kind === 'idle'
-                  ? [`no use lately, stays at ${Math.round(b.pct)}%`, 'green']
-                  : f.kind === 'hits'
-                    ? [`hits 100% at ${fmtResetAt(f.at, at)}${b.resetAt !== undefined ? `, ${fmtUntil(b.resetAt - f.at)} before reload` : ''}`, 'red']
-                    : [`on pace for ${Math.round(f.atReset)}% at reload ${reset}`.trim(), pctColor(f.atReset)]
+          )}
+          {agents.map(({ a, depth }, i) => {
+            const isLast = !agents.slice(i + 1).some(x => x.depth <= depth)
             return (
-              <Text key={`burn:${r.kind}`} wrap="truncate-end">
-                {'  '}
-                {(LIMIT_NAME[r.kind] ?? r.kind).padEnd(7)} <Text bold>{pace}</Text> · <Text color={color}>{line}</Text>
+              <Text key={a.id} wrap="truncate-end">
+                {'    '}
+                <Text dimColor>
+                  {'│ '.repeat(depth)}
+                  {isLast ? '└ ' : '├ '}
+                </Text>
+                <Text color={COLOR[a.status]}>{GLYPH[a.status]}</Text> <Text bold>{a.description || a.type}</Text>
+                <Text dimColor>
+                  {' '}
+                  · {a.type} · {modelName(a.model)} · {fmtTime(elapsed(a))} · {a.calls} calls · {a.tools} tools · {fmtTokens(total(a.tokens))} tok
+                </Text>
               </Text>
             )
           })}
         </Box>
+      ) : (
+        <Text dimColor>{'  '}Send a prompt to see its tokens, models and subagents.</Text>
       )}
+    </Box>
+  )
+
+  // Every session: a row each with its strip of the last five hours, then today by the hour.
+  const laneW = Math.max(12, Math.min(30, Math.floor(cols * 0.28)))
+  const titleW = Math.max(12, cols - laneW - 18)
+  const hourNow = new Date(at).getHours()
+  const hours = spark(hourly)
+  const peak = hourly.indexOf(Math.max(...hourly))
+  const sessionsBlock = (
+    <Box flexDirection="column" marginTop={1}>
+      {rule(`All sessions${elsewhere ? ` · ${elsewhere} working elsewhere` : ''}`, `today ${fmtUsd(today.usd)}`)}
+      {shown.map(e => {
+        const l = sessionLine(e, at, e.session === key)
+        const runs = lane(e, at - LANE_MS, at, laneW, l.state === 'running')
+        return (
+          <Box key={`session:${e.session}`} flexDirection="column">
+            <Text wrap="truncate-end">
+              {'  '}
+              <Text color={l.state === 'running' ? 'cyan' : l.state === 'silent' ? 'yellow' : undefined} dimColor={l.state === 'ended'}>
+                {l.state === 'running' ? '●' : l.state === 'idle' ? '✓' : '○'}
+              </Text>{' '}
+              <Text bold={l.state !== 'ended'} dimColor={l.state === 'ended'}>
+                {fit(l.title, titleW)}
+              </Text>{' '}
+              <Text dimColor>▕</Text>
+              {runs.map((r, i) => (
+                <Text key={`run:${i}`} color={r.kind === 'live' ? 'cyan' : r.kind === 'done' ? (e.session === key ? 'claude' : undefined) : undefined} dimColor={r.kind === 'idle'}>
+                  {r.text}
+                </Text>
+              ))}
+              <Text dimColor>▏</Text> <Text bold={l.state !== 'ended'}>{fmtUsd(e.costUsd).padStart(7)}</Text>
+            </Text>
+            <Text dimColor wrap="truncate-end">
+              {'      '}
+              {l.sub}
+            </Text>
+          </Box>
+        )
+      })}
+      <Text dimColor wrap="truncate-end">
+        {' '.repeat(5 + titleW + 1)}
+        {'5h ago'.padEnd(laneW - 1)}now
+      </Text>
+      <Text wrap="truncate-end">
+        {'  '}Today <Text bold>{fmtUsd(today.usd)}</Text>
+        <Text dimColor>
+          {' '}
+          · {fmtTokens(today.tokens)} tokens · {plural(today.prompts, 'prompt')} · {plural(today.sessions, 'session')}
+        </Text>
+      </Text>
+      {today.usd > 0 && (
+        <Text wrap="truncate-end">
+          {'  '}
+          <Text dimColor>by hour ▕</Text>
+          <Text dimColor>{hours.slice(0, hourNow)}</Text>
+          <Text color="claude">{hours.slice(hourNow, hourNow + 1) || ' '}</Text>
+          <Text dimColor>{hours.slice(hourNow + 1)}▏ 00–23 · peak {String(peak).padStart(2, '0')}:00 {fmtUsd(hourly[peak] ?? 0)}</Text>
+        </Text>
+      )}
+    </Box>
+  )
+
+  // Each limit: how full, its window as a sparkline with the pace carried on, and the estimate.
+  const sparkW = Math.max(12, Math.min(36, cols - 50))
+  const limitsBlock = limits.length > 0 && (
+    <Box flexDirection="column" marginTop={1}>
+      {rule('Limits · all sessions')}
+      {limits.map(({ r, b, est }) => {
+        const g = gauge(r.percentUsed, gaugeW)
+        const f = b.forecast
+        const pace = b.rate === undefined ? 'measuring…' : `${b.rate >= 10 ? Math.round(b.rate) : b.rate.toFixed(1)}%/${b.perLabel}`
+        const reset = b.resetAt !== undefined ? fmtResetAt(b.resetAt, at) : ''
+        const [line, color] =
+          f.kind === 'measuring'
+            ? ['shows once the window has moved', undefined]
+            : f.kind === 'idle'
+              ? [`no use lately, stays at ${Math.round(b.pct)}%`, 'green']
+              : f.kind === 'hits'
+                ? [`hits 100% at ${fmtResetAt(f.at, at)}${b.resetAt !== undefined ? `, ${fmtUntil(b.resetAt - f.at)} before reload` : ''}`, 'red']
+                : [`on pace for ${Math.round(f.atReset)}% at reload ${reset}`.trim(), pctColor(f.atReset)]
+        const w = windowSpark(b, at, sparkW)
+        const pad = ' '.repeat(10)
+        return (
+          <Box key={`limit:${r.kind}`} flexDirection="column">
+            <Text wrap="truncate-end">
+              {'  '}
+              <Text bold>{(LIMIT_NAME[r.kind] ?? r.kind).padEnd(8)}</Text>
+              <Text color={pctColor(r.percentUsed)}>{g.on}</Text>
+              <Text dimColor>{g.off}</Text> <Text bold>{Math.round(r.percentUsed)}%</Text>
+              <Text dimColor>{b.resetAt !== undefined ? ` · resets ${reset} · in ${fmtUntil(b.resetAt - at)}` : ''}</Text>
+            </Text>
+            <Text wrap="truncate-end">
+              {pad}
+              <Text color={pctColor(r.percentUsed)}>{w.past}</Text>
+              <Text color={color} dimColor>
+                {w.future}
+              </Text>{' '}
+              <Text bold>{pace}</Text> · <Text color={color}>{line}</Text>
+            </Text>
+            <Text wrap="truncate-end">
+              {pad}
+              <Text dimColor>used </Text>
+              <Text bold>{fmtUsd(est.spent.usd)}</Text>
+              <Text dimColor>
+                {' '}
+                · {fmtTokens(est.spent.tokens)} tok · {plural(est.spent.prompts, 'prompt')} · {plural(est.spent.sessions, 'session')}
+              </Text>
+            </Text>
+            {est.pace && (
+              <Text wrap="truncate-end">
+                {pad}
+                <Text dimColor>pace </Text>
+                <Text bold>
+                  {fmtUsd(est.pace.usd)}/{est.pace.perLabel}
+                </Text>
+                <Text dimColor>{est.usdAtReset !== undefined ? ` → ≈${fmtUsd(est.usdAtReset)} by the reload` : ''}</Text>
+              </Text>
+            )}
+            <Text wrap="truncate-end">
+              {pad}
+              <Text dimColor>left </Text>
+              {est.left && est.perPoint ? (
+                <Text>
+                  <Text bold color={pctColor(r.percentUsed)}>
+                    ≈{fmtUsd(est.left.usd)}
+                  </Text>
+                  <Text dimColor>
+                    {' '}
+                    · {fmtTokens(est.left.tokens)} tok{est.left.prompts !== undefined ? ` · ~${plural(est.left.prompts, 'prompt')}` : ''} · 1% ≈ {fmtUsd(est.perPoint.usd)}
+                  </Text>
+                </Text>
+              ) : (
+                <Text dimColor>estimated once the limit has moved 2 points</Text>
+              )}
+            </Text>
+          </Box>
+        )
+      })}
+    </Box>
+  )
+
+  const topEveryBlock = topEvery.length >= 2 && (
+    <Box flexDirection="column" marginTop={1}>
+      {rule('Costliest prompts · all sessions, 7 days')}
+      {topEvery.map(({ p, usd, tokens, where }, i) => (
+        <Text key={`top-every:${p.session}:${p.id}`} wrap="truncate-end">
+          {'  '}
+          {i + 1}. <Text bold>{fmtUsd(usd).padStart(6)}</Text> “{oneLine(p.text, Math.max(16, cols - 60)) || '(no text)'}”
+          <Text dimColor>
+            {' '}
+            · {fmtTokens(tokens)} tok · {where}
+          </Text>
+        </Text>
+      ))}
+    </Box>
+  )
+
+  return (
+    <Box flexDirection="column">
+      {/* The terminal's bar shows the first rows and scrolls the rest: the account-wide view comes
+          right after this session's figures, as the band's first line already sums up the prompt. */}
+      {sessionBlock}
+      {sessionsBlock}
+      {limitsBlock}
+      {promptBlock}
+      {topEveryBlock}
     </Box>
   )
 }
@@ -871,7 +938,7 @@ export const register: Register = on => {
     const started = await next(e)
     await $.command.register({
       name: 'usage-panel',
-      description: 'Show or hide the live Usage pane: statistics, this prompt, costliest prompts and burn rate',
+      description: 'Show or hide the live Usage pane: this session, this prompt, every session and the limits',
     })
     try {
       const usage = await $.session.usage()
@@ -914,7 +981,6 @@ export const register: Register = on => {
       await update($, posted, () => [])
       await update($, prompts, () => [])
       await update($, rows, () => [])
-      await update($, totals, () => null)
       await update($, session, s => ({ ...s, costUsd: 0 }))
     }
     return next(e)
@@ -1009,12 +1075,7 @@ export const register: Register = on => {
     const usage = result.usage
     const tools = result.toolUses.length
     const model = usage?.model || e.model
-    // The conversation's running totals: every call, main loop and subagents alike.
     const held = await read($, prompts)
-    await update($, totals, c => {
-      const base = c ?? seedTotals(held.map(normalize))
-      return { modelCalls: base.modelCalls + 1, toolCalls: base.toolCalls + tools, tokens: usage ? add(base.tokens, usage) : base.tokens }
-    })
     if (e.agentId) {
       const id = e.agentId
       await update($, prompts, list =>

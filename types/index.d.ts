@@ -75,13 +75,6 @@ export type PromptRow = {
   sentAt?: number
 }
 
-/** The whole conversation's usage since the panel started watching: every model call, main and subagents. */
-export type ConversationTotals = {
-  modelCalls: number
-  toolCalls: number
-  tokens: Tokens
-}
-
 /** One reading of a rate-limit window, kept (in the store, across sessions) when it moved. */
 export type BurnSample = { at: number; kind: string; pct: number; resetsAt?: string }
 
@@ -142,8 +135,6 @@ declare module 'claude-code' {
       prompts: PromptRun[]
       session: SessionFigures
       rows: PromptRow[]
-      /** Null until the first model call this mod sees: then seeded from the prompts it holds. */
-      totals: ConversationTotals | null
       now: number
       /** Where the context compacts (or fills, with auto-compact off); null until measured. */
       compact: CompactPoint | null

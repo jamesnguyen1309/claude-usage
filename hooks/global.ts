@@ -148,3 +148,14 @@ export const costliestEvery = (list: LedgerPrompt[], from: number, n: number): L
     .filter(p => p.endedAt > from && p.usd > 0)
     .sort((a, b) => b.usd - a.usd)
     .slice(0, n)
+
+/** What every session spent in each hour of the day that `from` (local midnight) starts. */
+export const hourlyUsd = (list: LedgerPrompt[], from: number, now: number): number[] => {
+  const out = Array.from({ length: 24 }, () => 0)
+  for (const p of list) {
+    if (p.endedAt <= from || p.endedAt > now) continue
+    const h = new Date(p.endedAt).getHours()
+    out[h] = (out[h] ?? 0) + p.usd
+  }
+  return out
+}

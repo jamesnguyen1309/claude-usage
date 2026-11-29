@@ -3,7 +3,7 @@
 import type { Burn } from './burn'
 import type { LimitEstimate, SessionState, Totals } from './global'
 import { stateOf } from './global'
-import type { AgentRun, ConversationTotals, LedgerEntry, ModelUse, PromptRun, RunStatus, SessionFigures, Tokens } from '../types'
+import type { AgentRun, LedgerEntry, ModelUse, PromptRun, RunStatus, SessionFigures, Tokens } from '../types'
 
 // ---- shared ---------------------------------------------------------------------
 
@@ -12,8 +12,8 @@ const MONO = "ui-monospace,'SF Mono',Menlo,Consolas,monospace"
 
 // Theme tokens: light by default, dark under the system's dark scheme.
 const CSS = `<style>
-.fg{fill:#1c1c1b}.mu{fill:#6b6a66}.su{fill:#9a9994}.card{fill:#f7f6f3;stroke:#e7e5e0}.track{fill:#ebe9e4}.ln{stroke:#e7e5e0}
-@media (prefers-color-scheme: dark){.fg{fill:#ededeb}.mu{fill:#a9a8a3}.su{fill:#7c7b77}.card{fill:#222221;stroke:#343432}.track{fill:#30302e}.ln{stroke:#343432}}
+.fg{fill:#1c1c1b}.mu{fill:#6b6a66}.su{fill:#9a9994}.card{fill:#f7f6f3;stroke:#e7e5e0}.track{fill:#ebe9e4}.ln{stroke:#e7e5e0}.tks{fill:none;stroke:#ebe9e4}.hero{fill:#fbf3ee;stroke:#f0dccf}
+@media (prefers-color-scheme: dark){.fg{fill:#ededeb}.mu{fill:#a9a8a3}.su{fill:#7c7b77}.card{fill:#222221;stroke:#343432}.track{fill:#30302e}.ln{stroke:#343432}.tks{stroke:#30302e}.hero{fill:#2a2420;stroke:#3d3029}}
 .live{animation:pulse 1.6s ease-in-out infinite}@keyframes pulse{50%{opacity:.3}}
 .crab .la{animation:step .5s steps(1) infinite}.crab .lb{animation:step .5s steps(1) infinite -.25s}
 .crab .bd{animation:bob .5s steps(1) infinite -.125s}.crab .cl{animation:wave 1s steps(1) infinite}.crab .cr{animation:wave 1s steps(1) infinite -.5s}
@@ -102,14 +102,6 @@ export const modelColor = (id: string): string => FAMILY_COLOR.find(([re]) => re
 
 export const STATUS_COLOR: Record<RunStatus, string> = { running: '#3B82F6', done: '#3B9C5F', aborted: '#C9A227', failed: '#D0453F' }
 
-// The four kinds of token, in the order the stacked bar draws them.
-export const PARTS: { key: keyof Tokens; label: string; color: string }[] = [
-  { key: 'input', label: 'in', color: '#3B82F6' },
-  { key: 'output', label: 'out', color: '#F97316' },
-  { key: 'cacheRead', label: 'cache read', color: '#14B8A6' },
-  { key: 'cacheWrite', label: 'cache write', color: '#A855F7' },
-]
-
 const pctColor = (pct: number): string => (pct >= 90 ? '#D0453F' : pct >= 70 ? '#C9A227' : '#3B9C5F')
 
 const LIMIT_NAME: Record<string, string> = { five_hour: '5-hour limit', seven_day: '7-day limit', spend_limit: 'Spend limit' }
@@ -164,6 +156,29 @@ const meter = (x: number, y: number, w: number, h: number, frac: number, color: 
   `<rect class="track" x="${x}" y="${y}" width="${w}" height="${h}" rx="${h / 2}"/>` +
   (frac > 0 ? `<rect x="${x}" y="${y}" width="${Math.max(h, Math.round(w * Math.min(1, frac)))}" height="${h}" rx="${h / 2}" fill="${color}"/>` : '')
 
+// An arc of a circle from fraction f0 to f1 of the way round, clockwise from twelve o'clock.
+const arcPath = (cx: number, cy: number, r: number, f0: number, f1: number): string => {
+  const a0 = -Math.PI / 2 + f0 * 2 * Math.PI
+  const a1 = -Math.PI / 2 + Math.min(f1, f0 + 0.9999) * 2 * Math.PI
+  const p = (a: number) => `${(cx + r * Math.cos(a)).toFixed(2)} ${(cy + r * Math.sin(a)).toFixed(2)}`
+  return `M${p(a0)}A${r} ${r} 0 ${f1 - f0 > 0.5 ? 1 : 0} 1 ${p(a1)}`
+}
+
+/**
+ * A ring meter: its track, the fill to `frac`, and optionally a dashed ghost on to `ghost` (where
+ * a forecast leads).
+ */
+const ring = (cx: number, cy: number, r: number, w: number, frac: number, color: string, ghost?: { to: number; color: string }): string => {
+  const f = Math.min(1, Math.max(0, frac))
+  return (
+    `<circle class="tks" cx="${cx}" cy="${cy}" r="${r}" stroke-width="${w}"/>` +
+    (ghost && ghost.to > f
+      ? `<path d="${arcPath(cx, cy, r, f, Math.min(1, ghost.to))}" fill="none" stroke="${ghost.color}" stroke-width="${w}" stroke-dasharray="2 2.5" opacity="0.7"/>`
+      : '') +
+    (f > 0.004 ? `<path d="${arcPath(cx, cy, r, 0, f)}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round"/>` : '')
+  )
+}
+
 // A rounded pill with centred white text; returns markup and width.
 const pill = (x: number, y: number, label: string, color: string, size = 11): { markup: string; w: number } => {
   const w = Math.round(textWidth(label, size, false, true) + 14)
@@ -209,7 +224,7 @@ export const limitName = (kind: string): string => LIMIT_NAME[kind] ?? kind
 export function sessionTiles(
   W: number,
   s: SessionFigures,
-  o: { now: number; prompts: number; calls: ConversationTotals; compact?: { prompts: number; perPrompt: number; isAuto: boolean } },
+  o: { now: number; prompts: number; compact?: { prompts: number; perPrompt: number; isAuto: boolean } },
 ): { source: string; height: number; alt: string } {
   const ctxPct = s.contextPercent ?? (s.contextTokens && s.contextWindow ? (s.contextTokens / s.contextWindow) * 100 : undefined)
   const tiles: Tile[] = []
@@ -223,8 +238,6 @@ export function sessionTiles(
     })
   }
   tiles.push(
-    { label: 'Model calls', value: String(o.calls.modelCalls) },
-    { label: 'Tool calls', value: String(o.calls.toolCalls) },
     { label: 'Prompts sent', value: String(o.prompts) },
     { label: 'Session cost', value: fmtUsd(s.costUsd) },
   )
@@ -245,36 +258,62 @@ export function sessionTiles(
     })
   }
   // The rate limits are the account's: they are drawn under All sessions.
-  return tileGrid(W, tiles)
+  const alt = tiles.map(t => `${t.label} ${t.value}${t.sub ? ` (${t.sub})` : ''}`).join(', ')
+
+  // The hero: the context as a ring, when the tokens reload, and what the session cost; under
+  // them a row of the session's counts.
+  const pad = 16
+  const r = W >= 360 ? 38 : 30
+  const cx = pad + r + 4
+  const cy = pad + r + 4
+  const out: string[] = []
+  out.push(ring(cx, cy, r, 9, (ctxPct ?? 0) / 100, ctxPct !== undefined ? pctColor(ctxPct) : '#9a9994'))
+  out.push(text(cx, cy + 5, ctxPct !== undefined ? `${Math.round(ctxPct)}%` : '—', { size: r >= 38 ? 21 : 17, weight: 700, anchor: 'middle' }))
+  out.push(text(cx, cy + 20, 'context', { size: 9.5, cls: 'su', anchor: 'middle' }))
+  if (s.contextTokens !== undefined && s.contextWindow) out.push(text(cx, cy + r + 22, `${fmtTokens(s.contextTokens)} / ${fmtTokens(s.contextWindow)}`, { size: 10.5, cls: 'mu', anchor: 'middle' }))
+
+  const x0 = cx + r + 24
+  const room = W - pad - x0
+  const costBeside = room >= 300
+  if (next) {
+    out.push(text(x0, pad + 14, 'Tokens reload in', { size: 11, cls: 'mu' }))
+    out.push(text(x0, pad + 48, fmtUntil(next.at - o.now), { size: 30, weight: 700, fill: CLAY }))
+    out.push(text(x0, pad + 68, `${limitName(next.kind).replace(/ limit$/, '')} window · ${fmtResetAt(next.at, o.now)}`, { size: 11, cls: 'su' }))
+  } else {
+    out.push(text(x0, pad + 14, 'Session cost', { size: 11, cls: 'mu' }))
+    out.push(text(x0, pad + 48, fmtUsd(s.costUsd), { size: 30, weight: 700 }))
+  }
+  const xc = Math.max(x0 + 170, W - pad - 130)
+  if (next && costBeside) {
+    out.push(text(xc, pad + 14, 'Session cost', { size: 11, cls: 'mu' }))
+    out.push(text(xc, pad + 46, fmtUsd(s.costUsd), { size: 24, weight: 700 }))
+    out.push(text(xc, pad + 68, `${o.prompts} prompt${o.prompts === 1 ? '' : 's'}`, { size: 11, cls: 'su' }))
+  }
+
+  // Under the countdown: the session cost when it has no room beside it, and how many prompts
+  // until the context compacts (amber when only a couple are left).
+  let ly = pad + 68
+  if (next && !costBeside) {
+    ly += 20
+    out.push(spans(x0, ly, [{ s: 'Session cost', size: 11, cls: 'mu' }, { s: fmtUsd(s.costUsd), size: 13, weight: 700, gap: 6 }]))
+  }
+  if (o.compact) {
+    ly += 20
+    const c = o.compact
+    out.push(
+      text(x0, ly, fitText(`${c.isAuto ? 'Auto-compact' : 'Context full'} in ~${c.prompts} prompt${c.prompts === 1 ? '' : 's'} · +${fmtTokens(c.perPrompt)} each`, 11, W - pad - x0), {
+        size: 11,
+        weight: 550,
+        ...(c.prompts <= 2 ? { fill: '#C9A227' } : { cls: 'mu' }),
+      }),
+    )
+  }
+  const height = Math.max(cy + r + 34, ly + 16)
+  const card = `<rect class="hero" x="0.5" y="0.5" width="${W - 1}" height="${height - 1}" rx="14"/>`
+  return { source: svg(W, height, card + out.join('')), height, alt }
 }
 
 export type Tile = { label: string; value: string; sub?: string; pct?: number; accent?: string }
-
-/** Tiles in a grid: four across when there is room, else two. */
-export function tileGrid(W: number, tiles: Tile[]): { source: string; height: number; alt: string } {
-  const gap = 8
-  const cols = Math.min(tiles.length, W >= 560 ? 4 : 2)
-  const tw = (W - gap * (cols - 1)) / cols
-  const th = 64
-  const rows = Math.ceil(tiles.length / cols)
-  const body = tiles
-    .map((t, i) => {
-      const x = (i % cols) * (tw + gap)
-      const y = Math.floor(i / cols) * (th + gap)
-      return (
-        `<rect class="card" x="${x + 0.5}" y="${y + 0.5}" width="${tw - 1}" height="${th - 1}" rx="10"/>` +
-        text(x + 12, y + 20, t.label, { size: 11, cls: 'mu' }) +
-        text(x + 12, y + 42, t.value, { size: 19, weight: 650, fill: t.accent }) +
-        // Without a meter, the note takes the meter's line, so a wide value never crowds it.
-        (t.sub && t.pct === undefined ? text(x + 12, y + th - 8, fitText(t.sub, 10.5, tw - 24), { size: 10.5, cls: 'su' }) : '') +
-        (t.sub && t.pct !== undefined ? text(x + tw - 12, y + 42, fitText(t.sub, 10.5, tw - 36 - textWidth(t.value, 19, false, true)), { size: 10.5, cls: 'su', anchor: 'end' }) : '') +
-        (t.pct !== undefined ? meter(x + 12, y + th - 14, tw - 24, 4, t.pct / 100, pctColor(t.pct)) : '')
-      )
-    })
-    .join('')
-  const height = rows * th + (rows - 1) * gap
-  return { source: svg(W, height, body), height, alt: tiles.map(t => `${t.label} ${t.value}${t.sub ? ` (${t.sub})` : ''}`).join(', ') }
-}
 
 // ---- pane: the current prompt -----------------------------------------------------
 
@@ -301,46 +340,47 @@ export function promptCard(
   y += 21
   out.push(text(pad, y, fitText(`“${p.text || '(no text)'}”`, 13, inner), { size: 13, weight: 500 }))
 
-  // Big token count, calls and tools.
-  y += 38
+  // The token count, and how much of what the model read came from the cache.
+  y += 36
   const big = fmtTokens(sum)
+  const hit = cacheHit(t)
   out.push(spans(pad, y, [{ s: big, size: 26, weight: 700 }, { s: 'tokens', size: 12, cls: 'mu', gap: 7 }]))
-  out.push(text(W - pad, y, `${extra.calls} model calls  ·  ${extra.tools} tool calls`, { size: 11, cls: 'mu', anchor: 'end' }))
-
-  // The tokens as figures: each kind, how much of the input came from the cache, and the
-  // average a model call cost in tokens.
-  y += 12
-  y = tokenFigures(out, pad, y, inner, t, extra.calls)
+  if (hit !== undefined) out.push(text(W - pad, y, `${Math.round(hit)}% cache hit`, { size: 11.5, cls: 'mu', anchor: 'end' }))
 
   // A cache rewrite, in amber: why this prompt cost more than its tokens suggest.
   if (extra.note) {
-    y += 8
+    y += 20
     out.push(text(pad, y, fitText(extra.note, 11, inner), { size: 11, weight: 500, fill: '#C9A227' }))
-    y += 4
   }
 
-  // Models.
-  y += 16
+  // Each model: its name, and its share of the prompt's tokens as a bar.
+  y += 14
   out.push(`<line class="ln" x1="${pad}" y1="${y}" x2="${W - pad}" y2="${y}"/>`)
-  y += 22
-  out.push(text(pad, y, 'Models', { size: 11, cls: 'mu', weight: 600 }))
   if (p.models.length === 0) {
     y += 22
     out.push(text(pad, y, 'Waiting for the first model call…', { size: 12, cls: 'su' }))
   }
+  const nameW = Math.max(0, ...p.models.map(m => textWidth(modelName(m.model), 12, false, true))) + 26
   for (const m of p.models) {
-    y += 12
-    out.push(modelRow(pad, y, inner, m, sum))
-    y += 34
+    y += 24
+    const tokens = total(m.tokens)
+    const tok = fmtTokens(tokens)
+    const tokW = 46
+    const barX = pad + nameW
+    const barW = Math.max(30, inner - nameW - tokW - 8)
+    out.push(`<rect x="${pad}" y="${y - 9}" width="9" height="9" rx="2.5" fill="${modelColor(m.model)}"/>`)
+    out.push(text(pad + 15, y, modelName(m.model), { size: 12, weight: 600 }))
+    out.push(meter(barX, y - 7, barW, 5, sum ? tokens / sum : 0, modelColor(m.model)))
+    out.push(text(W - pad, y, tok, { size: 11.5, cls: 'mu', anchor: 'end' }))
   }
-  y += 14
+  y += 16
 
   const height = y
   const card = `<rect class="card" x="0.5" y="0.5" width="${W - 1}" height="${height - 1}" rx="12"/>`
   const alt =
-    `${extra.title ?? (p.status === 'running' ? 'Working on' : 'Last prompt')}: ${p.text}. ${fmtTokens(sum)} tokens ` +
-    `(${PARTS.map(part => `${part.label} ${fmtTokens(t[part.key])}`).join(', ')}). ` +
-    `Models: ${p.models.map(m => `${modelName(m.model)} (${m.model}) ${whereOf(m)} ${fmtTokens(total(m.tokens))}`).join('; ') || 'none yet'}.` +
+    `${extra.title ?? (p.status === 'running' ? 'Working on' : 'Last prompt')}: ${p.text}. ${fmtTokens(sum)} tokens` +
+    `${hit === undefined ? '' : `, ${Math.round(hit)}% cache hit`}. ` +
+    `Models: ${p.models.map(m => `${modelName(m.model)} ${fmtTokens(total(m.tokens))}`).join('; ') || 'none yet'}.` +
     (extra.note ? ` ${extra.note}.` : '')
   return { source: svg(W, height, card + out.join('')), height, alt }
 }
@@ -349,30 +389,6 @@ export function promptCard(
 export const cacheHit = (t: Tokens): number | undefined => {
   const read = t.input + t.cacheRead + t.cacheWrite
   return read > 0 ? (t.cacheRead / read) * 100 : undefined
-}
-
-// Small figure cells in rows, top-left at (x, y): each kind of token, the cache hit rate and
-// tokens per call. Returns the y below them.
-const tokenFigures = (out: string[], x: number, y: number, w: number, t: Tokens, calls: number): number => {
-  const hit = cacheHit(t)
-  const cells: { label: string; value: string; color: string }[] = [
-    ...PARTS.map(part => ({ label: part.label.replace(/^in$/, 'input').replace(/^out$/, 'output'), value: fmtTokens(t[part.key]), color: part.color })),
-    { label: 'cache hit', value: hit === undefined ? '—' : `${Math.round(hit)}%`, color: '#14B8A6' },
-    { label: 'per call', value: calls ? fmtTokens(total(t) / calls) : '—', color: '#888780' },
-  ]
-  const gap = 6
-  const cols = w >= 540 ? 6 : w >= 270 ? 3 : 2
-  const cw = (w - gap * (cols - 1)) / cols
-  const ch = 40
-  cells.forEach((c, i) => {
-    const cx = x + (i % cols) * (cw + gap)
-    const cy = y + Math.floor(i / cols) * (ch + gap)
-    out.push(`<rect class="track" x="${cx}" y="${cy}" width="${cw}" height="${ch}" rx="7" opacity="0.55"/>`)
-    out.push(`<rect x="${cx + 9}" y="${cy + 9}" width="7" height="7" rx="2" fill="${c.color}"/>`)
-    out.push(text(cx + 21, cy + 16, fitText(c.label, 10.5, cw - 28), { size: 10.5, cls: 'mu' }))
-    out.push(text(cx + 9, cy + 33, c.value, { size: 14, weight: 700 }))
-  })
-  return y + Math.ceil(cells.length / cols) * (ch + gap) + 6
 }
 
 /**
@@ -389,30 +405,6 @@ export const mainModelOf = (p: PromptRun): string => {
 export const whereOf = (m: ModelUse): string => {
   const n = m.agentIds.length
   return [m.mainCalls ? 'main' : '', n ? `${n} subagent${n === 1 ? '' : 's'}` : ''].filter(Boolean).join(' + ')
-}
-
-// One model: colour chip, name, id, where it ran, its share of the prompt's tokens.
-const modelRow = (x: number, y: number, w: number, m: ModelUse, promptTotal: number): string => {
-  const color = modelColor(m.model)
-  const tokens = total(m.tokens)
-  const name = modelName(m.model)
-  const right = `${fmtTokens(tokens)}  ·  ${m.mainCalls + m.agentCalls} calls`
-  const nameW = textWidth(name, 12.5, false, true) + 8
-  const rightW = textWidth(right, 11) + 16
-  return (
-    `<rect x="${x}" y="${y + 1}" width="10" height="10" rx="3" fill="${color}"/>` +
-    spans(x + 16, y + 10.5, [
-      { s: name, size: 12.5, weight: 600 },
-      { s: fitText(m.model, 10.5, w - 16 - nameW - rightW, true), size: 10.5, cls: 'su', isMono: true, gap: 8 },
-    ]) +
-    text(x + w, y + 10.5, right, { size: 11, cls: 'mu', anchor: 'end' }) +
-    text(
-      x + 16,
-      y + 25,
-      fitText(`${promptTotal ? Math.round((tokens / promptTotal) * 100) : 0}% of the prompt's tokens  ·  ${whereOf(m)}`, 10.5, w - 16),
-      { size: 10.5, cls: 'su' },
-    )
-  )
 }
 
 // ---- pane: subagent and history rows ------------------------------------------------
@@ -551,10 +543,6 @@ export function burnCard(W: number, b: Burn, now: number, est?: LimitEstimate, m
   const reset = b.resetAt !== undefined ? fmtResetAt(b.resetAt, now) : undefined
   const rate = b.rate === undefined ? 'measuring…' : `${b.rate >= 10 ? Math.round(b.rate) : b.rate.toFixed(1)}% / ${b.perLabel}`
 
-  let y = 22
-  out.push(spans(pad, y, [{ s: name, size: 12, weight: 600 }, { s: `${Math.round(b.pct)}% used`, size: 11, cls: 'mu', gap: 8 }]))
-  out.push(text(W - pad, y, rate, { size: 12, weight: 650, anchor: 'end' }))
-
   // The forecast, coloured by how it ends.
   const f = b.forecast
   const [line, color] =
@@ -565,25 +553,42 @@ export function burnCard(W: number, b: Burn, now: number, est?: LimitEstimate, m
         : f.kind === 'hits'
           ? [`Hits 100% at ${fmtResetAt(f.at, now)}${b.resetAt !== undefined ? `, ${fmtUntil(b.resetAt - f.at)} before it reloads` : ''}`, '#D0453F']
           : [`On pace for ${Math.round(f.atReset)}% when it reloads ${reset ?? ''}`.trim(), pctColor(f.atReset)]
-  y += 19
-  out.push(text(pad, y, fitText(line, 11.5, inner), { size: 11.5, weight: 500, ...(color ? { fill: color } : { cls: 'mu' }) }))
+
+  // The header: a ring of how much is used, ghosted on to where the pace leads; the name and the
+  // reload beside it; the pace at the right.
+  const rr = 22
+  const rcx = pad + rr + 2
+  const rcy = 14 + rr
+  const to = f.kind === 'hits' ? 1 : f.kind === 'makes' ? f.atReset / 100 : undefined
+  out.push(ring(rcx, rcy, rr, 6, b.pct / 100, pctColor(b.pct), to !== undefined && color ? { to, color } : undefined))
+  out.push(text(rcx, rcy + 4.5, `${Math.round(b.pct)}%`, { size: 12.5, weight: 700, anchor: 'middle' }))
+  const hx = rcx + rr + 12
+  const rateW = textWidth(rate, 13, false, true) + 8
+  out.push(text(hx, rcy - 3, fitText(name, 13.5, W - pad - hx - rateW), { size: 13.5, weight: 650 }))
+  if (b.resetAt !== undefined) out.push(text(hx, rcy + 13, fitText(`reloads ${reset} · in ${fmtUntil(b.resetAt - now)}`, 11, W - pad - hx - rateW), { size: 11, cls: 'su' }))
+  out.push(text(W - pad, rcy - 3, rate, { size: 13, weight: 700, anchor: 'end' }))
+  out.push(text(W - pad, rcy + 13, 'pace', { size: 10, cls: 'su', anchor: 'end' }))
+
+  let y = rcy + rr + 22
+  out.push(text(pad, y, fitText(line, 11.5, inner), { size: 11.5, weight: 550, ...(color ? { fill: color } : { cls: 'mu' }) }))
 
   // The chart: the window from its start to its reload, 0 to 100%.
-  y += 12
-  const ch = 54
+  y += 10
+  const ch = 58
   const x0 = b.start
   const x1 = b.resetAt ?? Math.max(now + 1, ...b.series.map(p => p.at))
   const fx = (t: number) => pad + ((Math.min(x1, Math.max(x0, t)) - x0) / Math.max(1, x1 - x0)) * inner
   const fy = (pct: number) => y + ch - (Math.min(100, Math.max(0, pct)) / 100) * ch
-  out.push(`<rect class="track" x="${pad}" y="${y}" width="${inner}" height="${ch}" rx="6" opacity="0.45"/>`)
-  out.push(`<line class="ln" x1="${pad}" y1="${fy(70)}" x2="${W - pad}" y2="${fy(70)}" stroke-dasharray="2 3"/>`)
-  // Actual: a step line, each reading held until the next.
+  out.push(`<rect class="track" x="${pad}" y="${y}" width="${inner}" height="${ch}" rx="7" opacity="0.4"/>`)
+  for (const g of [50, 70, 90]) out.push(`<line class="ln" x1="${pad}" y1="${fy(g)}" x2="${W - pad}" y2="${fy(g)}" stroke-dasharray="2 3"/>`)
+  // Actual: a step line, each reading held until the next, over a light fill.
   const pts = b.series.filter(p => p.at >= x0)
   const first = b.series.findLast(p => p.at < x0)
   const steps = first ? [{ at: x0, pct: first.pct }, ...pts] : pts
   if (steps.length) {
     let d = `M${fx(steps[0]!.at)} ${fy(steps[0]!.pct)}`
     for (let i = 1; i < steps.length; i++) d += `H${fx(steps[i]!.at)}V${fy(steps[i]!.pct)}`
+    out.push(`<path d="${d}V${fy(0)}H${fx(steps[0]!.at)}Z" fill="${pctColor(b.pct)}" opacity="0.13"/>`)
     out.push(`<path d="${d}" fill="none" stroke="${pctColor(b.pct)}" stroke-width="2" stroke-linejoin="round"/>`)
   }
   // Projected: the pace carried on.
@@ -593,26 +598,49 @@ export function burnCard(W: number, b: Burn, now: number, est?: LimitEstimate, m
     out.push(`<path d="M${fx(now)} ${fy(b.pct)}L${fx(endAt)} ${fy(endPct)}" fill="none" stroke="${color ?? '#888780'}" stroke-width="1.6" stroke-dasharray="4 3"/>`)
     if (f.kind === 'hits') out.push(`<circle cx="${fx(endAt)}" cy="${fy(100)}" r="3" fill="${color}"/>`)
   }
-  out.push(`<circle cx="${fx(now)}" cy="${fy(b.pct)}" r="3.2" fill="${pctColor(b.pct)}"/>`)
-  y += ch + 15
-  out.push(text(pad, y, 'window start', { size: 10, cls: 'su' }))
-  out.push(text(fx(now), y, 'now', { size: 10, cls: 'su', anchor: fx(now) > W - pad - 40 ? 'end' : fx(now) < pad + 70 ? 'start' : 'middle' }))
-  if (reset) out.push(text(W - pad, y, `reloads ${reset}`, { size: 10, cls: 'su', anchor: 'end' }))
-  y += 12
+  out.push(`<line class="ln" x1="${fx(now)}" y1="${y}" x2="${fx(now)}" y2="${y + ch}"/>`)
+  out.push(`<circle cx="${fx(now)}" cy="${fy(b.pct)}" r="3.4" fill="${pctColor(b.pct)}"/>`)
+  y += ch + 14
+  out.push(text(pad, y, 'window start', { size: 9.5, cls: 'su' }))
+  out.push(text(fx(now), y, 'now', { size: 9.5, cls: 'su', anchor: fx(now) > W - pad - 40 ? 'end' : fx(now) < pad + 70 ? 'start' : 'middle' }))
+  if (reset) out.push(text(W - pad, y, reset, { size: 9.5, cls: 'su', anchor: 'end' }))
 
-  // Every session's use in this window, and what the rest of it is worth: label above value, so
-  // a half-width card beside the other limit still fits them.
+  // Every session's use in this window, its pace, and what the rest is worth: three columns
+  // when they fit, else the lines one under another.
   const lines = est ? estimateLines(est, now) : []
-  if (lines.length) {
-    y += 6
-    out.push(`<line class="ln" x1="${pad}" y1="${y}" x2="${W - pad}" y2="${y}"/>`)
-    for (const l of lines) {
-      y += 16
-      out.push(text(pad, y, l.label, { size: 10.5, cls: 'su' }))
-      y += 15
-      out.push(text(pad, y, fitText(l.value, 11.5, inner), { size: 11.5, weight: 600, ...(l.color ? { fill: l.color } : {}) }))
-    }
+  if (est) {
     y += 12
+    out.push(`<line class="ln" x1="${pad}" y1="${y}" x2="${W - pad}" y2="${y}"/>`)
+    const cw = inner / 3
+    if (cw >= 104) {
+      const t = est.spent
+      const cols = [
+        { label: 'Used · all sessions', value: fmtUsd(t.usd), subs: [`${fmtTokens(t.tokens)} tok · ${t.prompts} prompt${t.prompts === 1 ? '' : 's'}`, `${t.sessions} session${t.sessions === 1 ? '' : 's'}`] },
+        est.pace
+          ? { label: 'Spend pace', value: `${fmtUsd(est.pace.usd)}/${est.pace.perLabel === 'hour' ? 'h' : 'd'}`, subs: est.usdAtReset !== undefined ? [`≈${fmtUsd(est.usdAtReset)} by reload`] : [] }
+          : { label: 'Spend pace', value: '—', subs: ['measuring'] },
+        est.left && est.perPoint
+          ? { label: 'Left', value: `≈${fmtUsd(est.left.usd)}`, color: pctColor(est.pct), subs: [`${fmtTokens(est.left.tokens)} tok${est.left.prompts !== undefined ? ` · ~${est.left.prompts} prompts` : ''}`, `1% ≈ ${fmtUsd(est.perPoint.usd)}`] }
+          : { label: 'Left', value: '—', subs: ['once it moves 2 points'] },
+      ]
+      cols.forEach((c, i) => {
+        const x = pad + i * cw
+        out.push(text(x, y + 18, fitText(c.label, 10, cw - 8), { size: 10, cls: 'su' }))
+        out.push(text(x, y + 38, fitText(c.value, 16, cw - 8), { size: 16, weight: 700, ...('color' in c && c.color ? { fill: c.color } : {}) }))
+        c.subs.forEach((s, j) => out.push(text(x, y + 54 + j * 13, fitText(s, 10.5, cw - 8), { size: 10.5, cls: 'mu' })))
+      })
+      y += 54 + 13 + 10
+    } else {
+      for (const l of lines) {
+        y += 16
+        out.push(text(pad, y, l.label, { size: 10.5, cls: 'su' }))
+        y += 15
+        out.push(text(pad, y, fitText(l.value, 11.5, inner), { size: 11.5, weight: 600, ...(l.color ? { fill: l.color } : {}) }))
+      }
+      y += 12
+    }
+  } else {
+    y += 10
   }
 
   // Side by side, the shorter card is drawn as tall as the other.
@@ -666,40 +694,109 @@ export function sessionLine(e: LedgerEntry, now: number, isMine: boolean): { tit
   }
   const since = state === 'ended' && e.endedAt !== undefined ? e.endedAt : (e.prompts.at(-1)?.endedAt ?? e.updatedAt)
   const last = e.latest ? ` · last “${e.latest}”` : ''
-  return { title, sub: `${STATE_LABEL[state]} ${fmtUntil(now - since)} · ${fmtUsd(e.costUsd)} this session${last}`, state }
+  return { title, sub: `${STATE_LABEL[state]} ${fmtUntil(now - since)}${last}`, state }
 }
 
-/** The sessions: one row each, the working ones with Claude at work beside them. */
+/** How far back the sessions' activity strips reach. */
+export const LANE_MS = 5 * 60 * 60_000
+
+const SESSION_HUE = ['#D97757', '#7F77DD', '#1D9E75', '#378ADD', '#C98A2B', '#C2577A']
+
+/**
+ * The sessions: one row each, what it is doing, and under it a strip of its prompts over the last
+ * five hours (each prompt a block from when it started to when it ended, deeper for costlier ones;
+ * the one in progress pulses). One time axis for all, so overlapping work lines up.
+ */
 export function sessionsCard(W: number, list: LedgerEntry[], mine: string, now: number): { source: string; height: number; alt: string } {
   const pad = 14
-  const rowH = 42
+  const rowH = 62
+  const from = now - LANE_MS
+  const x0 = pad + 24
+  const x1 = W - pad
+  const fx = (t: number) => x0 + ((Math.min(now, Math.max(from, t)) - from) / LANE_MS) * (x1 - x0)
+  const maxUsd = Math.max(0.01, ...list.flatMap(e => e.prompts.filter(p => p.endedAt > from).map(p => p.usd)))
   const out: string[] = []
   const alts: string[] = []
   list.forEach((e, i) => {
-    const y = 8 + i * rowH
+    const y = 10 + i * rowH
     const l = sessionLine(e, now, e.session === mine)
+    const hue = e.session === mine ? CLAY : (SESSION_HUE[(i % (SESSION_HUE.length - 1)) + 1] ?? '#888780')
     out.push(
       l.state === 'running'
-        ? crab(pad + 8, y + 15, 16)
+        ? crab(pad + 8, y + 12, 16)
         : l.state === 'idle'
-          ? statusMark(pad + 8, y + 15, 'done')
-          : `<circle cx="${pad + 8}" cy="${y + 15}" r="3.5" fill="${l.state === 'silent' ? '#C9A227' : '#9a9994'}"/>`,
+          ? statusMark(pad + 8, y + 12, 'done')
+          : `<circle cx="${pad + 8}" cy="${y + 12}" r="3.5" fill="${l.state === 'silent' ? '#C9A227' : '#9a9994'}"/>`,
     )
-    out.push(text(pad + 24, y + 19, fitText(l.title, 13, W - pad * 2 - 24), { size: 13, weight: 600 }))
-    out.push(text(pad + 24, y + 34, fitText(l.sub, 11, W - pad * 2 - 24), { size: 11, cls: l.state === 'running' ? 'mu' : 'su' }))
-    if (i < list.length - 1) out.push(`<line class="ln" x1="${pad + 24}" y1="${y + rowH - 0.5}" x2="${W - pad}" y2="${y + rowH - 0.5}"/>`)
+    // The session's cost at the right, its name taking the rest.
+    const cost = fmtUsd(e.costUsd)
+    const costW = textWidth(cost, 12.5, false, true) + 10
+    out.push(text(x0, y + 16, fitText(l.title, 13, x1 - x0 - costW), { size: 13, weight: 600 }))
+    out.push(text(x1, y + 16, cost, { size: 12.5, weight: 650, anchor: 'end', cls: l.state === 'ended' ? 'mu' : 'fg' }))
+    out.push(text(x0, y + 31, fitText(l.sub, 11, x1 - x0), { size: 11, cls: l.state === 'running' ? 'mu' : 'su' }))
+    // The strip.
+    const ly = y + 40
+    out.push(`<rect class="track" x="${x0}" y="${ly}" width="${x1 - x0}" height="8" rx="3" opacity="0.6"/>`)
+    for (const p of e.prompts) {
+      if (p.endedAt <= from) continue
+      const a = fx(p.startedAt)
+      const w = Math.max(2.5, fx(p.endedAt) - a)
+      const depth = 0.35 + 0.65 * Math.min(1, p.usd / maxUsd)
+      out.push(`<rect x="${a.toFixed(1)}" y="${ly}" width="${w.toFixed(1)}" height="8" rx="2" fill="${hue}" opacity="${depth.toFixed(2)}"/>`)
+    }
+    if (l.state === 'running' && e.live) {
+      const a = fx(e.live.startedAt)
+      out.push(`<rect class="live" x="${a.toFixed(1)}" y="${ly - 1}" width="${Math.max(3, fx(now) - a).toFixed(1)}" height="10" rx="2.5" fill="${hue}"/>`)
+    }
+    if (i < list.length - 1) out.push(`<line class="ln" x1="${x0}" y1="${y + rowH - 4.5}" x2="${x1}" y2="${y + rowH - 4.5}"/>`)
     alts.push(`${l.title} (${STATE_LABEL[l.state]}): ${l.sub}`)
   })
-  const height = 8 + list.length * rowH + 6
+  // The axis: the hours under the last strip.
+  const ay = 10 + list.length * rowH + 4
+  for (let h = 0; h <= 5; h++) {
+    const x = x0 + (h / 5) * (x1 - x0)
+    const label = h === 5 ? 'now' : `${5 - h}h ago`
+    out.push(text(x, ay, label, { size: 9.5, cls: 'su', anchor: h === 0 ? 'start' : h === 5 ? 'end' : 'middle' }))
+  }
+  const height = ay + 10
   const card = `<rect class="card" x="0.5" y="0.5" width="${W - 1}" height="${height - 1}" rx="12"/>`
   return { source: svg(W, height, card + out.join('')), height, alt: `Sessions: ${alts.join('; ')}` }
 }
 
-/** Today across every session. */
-export const todayTiles = (W: number, t: Totals) =>
-  tileGrid(W, [
-    { label: 'Cost today', value: fmtUsd(t.usd), sub: 'all sessions' },
-    { label: 'Tokens today', value: fmtTokens(t.tokens) },
-    { label: 'Prompts today', value: String(t.prompts) },
-    { label: 'Sessions today', value: String(t.sessions) },
-  ])
+/**
+ * Today across every session: what it cost, its tokens, prompts and sessions, and a bar per hour
+ * of what was spent in it (the hour in progress in the accent).
+ */
+export function todayCard(W: number, t: Totals, hourly: number[], hourNow: number): { source: string; height: number; alt: string } {
+  const pad = 16
+  const out: string[] = []
+  out.push(text(pad, pad + 12, 'Today · all sessions', { size: 11, cls: 'mu' }))
+  out.push(text(pad, pad + 42, fmtUsd(t.usd), { size: 26, weight: 700 }))
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`
+  out.push(text(pad, pad + 61, fitText(`${fmtTokens(t.tokens)} tokens · ${plural(t.prompts, 'prompt')} · ${plural(t.sessions, 'session')}`, 11, W - pad * 2), { size: 11, cls: 'su' }))
+
+  // The hours: beside the figures when there is room, else under them.
+  const isBeside = W >= 520
+  const bx = isBeside ? Math.max(pad + 200, W * 0.42) : pad
+  const by = isBeside ? pad + 4 : pad + 78
+  const bw = W - pad - bx
+  const bh = 50
+  const max = Math.max(0.0001, ...hourly)
+  const step = bw / 24
+  hourly.forEach((usd, h) => {
+    const hgt = usd > 0 ? Math.max(2, (usd / max) * bh) : 1.5
+    const color = h === hourNow ? CLAY : usd > 0 ? '#C9B8AE' : undefined
+    out.push(
+      color
+        ? `<rect x="${(bx + h * step + 1).toFixed(1)}" y="${(by + bh - hgt).toFixed(1)}" width="${Math.max(1.5, step - 2).toFixed(1)}" height="${hgt.toFixed(1)}" rx="1.5" fill="${color}"/>`
+        : `<rect class="track" x="${(bx + h * step + 1).toFixed(1)}" y="${(by + bh - hgt).toFixed(1)}" width="${Math.max(1.5, step - 2).toFixed(1)}" height="${hgt.toFixed(1)}" rx="0.75"/>`,
+    )
+  })
+  for (const h of [0, 6, 12, 18]) out.push(text(bx + h * step + 1, by + bh + 13, String(h).padStart(2, '0'), { size: 9.5, cls: 'su' }))
+  const peak = hourly.indexOf(Math.max(...hourly))
+  if (hourly[peak]) out.push(text(W - pad, by + bh + 13, `peak ${String(peak).padStart(2, '0')}:00 · ${fmtUsd(hourly[peak] ?? 0)}`, { size: 9.5, cls: 'su', anchor: 'end' }))
+  const height = (isBeside ? pad + 4 + bh + 13 : by + bh + 13) + pad - 2
+  const card = `<rect class="card" x="0.5" y="0.5" width="${W - 1}" height="${height - 1}" rx="12"/>`
+  const alt = `Today, all sessions: ${fmtUsd(t.usd)}, ${fmtTokens(t.tokens)} tokens, ${plural(t.prompts, 'prompt')}, ${plural(t.sessions, 'session')}`
+  return { source: svg(W, height, card + out.join('')), height, alt }
+}

@@ -1,4 +1,4 @@
-// The prompt cache, the context window's growth and the costliest prompts: pure functions over
+// The prompt cache and the context window's growth: pure functions over
 // the prompts the mod keeps; the drawing is in draw.ts and register.tsx.
 import type { CacheTtl, PromptRun, Tokens } from '../types'
 
@@ -63,12 +63,3 @@ export function promptsUntil(list: PromptRun[], current: number, limit: number):
   const perPrompt = (last - first) / (run.length - 1)
   return { prompts: Math.max(0, Math.ceil((limit - current) / perPrompt)), perPrompt }
 }
-
-/** The finished prompts that cost the most, costliest first. */
-export const costliest = <P extends PromptRun>(list: P[], costOf: (p: P) => number, n: number): { p: P; usd: number }[] =>
-  list
-    .filter(p => p.status !== 'running' && p.costAtEnd !== undefined)
-    .map(p => ({ p, usd: costOf(p) }))
-    .filter(r => r.usd > 0)
-    .sort((a, b) => b.usd - a.usd)
-    .slice(0, n)
