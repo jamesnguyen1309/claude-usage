@@ -1,7 +1,9 @@
 // SVG drawings for the desktop: the pane's cards and rows, and the band above the prompt.
 // Pure functions of the mod's state; each returns markup and its height in CSS pixels.
 import type { Burn } from './burn'
-import type { AgentRun, ConversationTotals, ModelUse, PromptRun, RunStatus, SessionFigures, Tokens } from '../types'
+import type { LimitEstimate, SessionState, Totals } from './global'
+import { stateOf } from './global'
+import type { AgentRun, ConversationTotals, LedgerEntry, ModelUse, PromptRun, RunStatus, SessionFigures, Tokens } from '../types'
 
 // ---- shared ---------------------------------------------------------------------
 
@@ -209,7 +211,6 @@ export function sessionTiles(
   s: SessionFigures,
   o: { now: number; prompts: number; calls: ConversationTotals; compact?: { prompts: number; perPrompt: number; isAuto: boolean } },
 ): { source: string; height: number; alt: string } {
-  type Tile = { label: string; value: string; sub?: string; pct?: number; accent?: string }
   const ctxPct = s.contextPercent ?? (s.contextTokens && s.contextWindow ? (s.contextTokens / s.contextWindow) * 100 : undefined)
   const tiles: Tile[] = []
   const next = nextReset(s, o.now)
@@ -243,12 +244,14 @@ export function sessionTiles(
       accent: o.compact.prompts <= 2 ? '#C9A227' : undefined,
     })
   }
-  for (const r of s.rateLimits) {
-    const at = r.resetsAt ? Date.parse(r.resetsAt) : NaN
-    const sub = Number.isFinite(at) ? `resets ${fmtResetAt(at, o.now)}` : undefined
-    tiles.push({ label: limitName(r.kind), value: `${Math.round(r.percentUsed)}%`, sub, pct: r.percentUsed })
-  }
+  // The rate limits are the account's: they are drawn under All sessions.
+  return tileGrid(W, tiles)
+}
 
+export type Tile = { label: string; value: string; sub?: string; pct?: number; accent?: string }
+
+/** Tiles in a grid: four across when there is room, else two. */
+export function tileGrid(W: number, tiles: Tile[]): { source: string; height: number; alt: string } {
   const gap = 8
   const cols = Math.min(tiles.length, W >= 560 ? 4 : 2)
   const tw = (W - gap * (cols - 1)) / cols
@@ -441,14 +444,15 @@ export function agentRow(W: number, a: AgentRun, depth: number, elapsedMs: numbe
 /** The prompts that cost the most: each one's text, cost, tokens, time and when it was sent. */
 export function topCard(
   W: number,
-  top: { p: PromptRun; usd: number; tokens: number }[],
+  top: { p: { text: string; startedAt: number; endedAt?: number }; usd: number; tokens: number; where?: string }[],
   now: number,
+  title = 'Costliest prompts',
 ): { source: string; height: number; alt: string } {
   const pad = 14
   const rowH = 40
   const max = top[0]?.usd ?? 0
   const out: string[] = []
-  top.forEach(({ p, usd, tokens }, i) => {
+  top.forEach(({ p, usd, tokens, where }, i) => {
     const y = 10 + i * rowH
     const cost = fmtUsd(usd)
     const costW = textWidth(cost, 13, false, true) + 12
@@ -456,13 +460,13 @@ export function topCard(
     out.push(text(pad, y + 16, `${i + 1}`, { size: 12, cls: 'su', weight: 600 }))
     out.push(text(pad + 18, y + 16, fitText(`“${p.text || '(no text)'}”`, 12.5, W - pad * 2 - 18 - costW), { size: 12.5, weight: 500 }))
     out.push(text(W - pad, y + 16, cost, { size: 13, weight: 700, anchor: 'end' }))
-    out.push(text(pad + 18, y + 31, fitText(`${fmtTokens(tokens)} tokens  ·  ${fmtTime((p.endedAt ?? p.startedAt) - p.startedAt)}  ·  sent ${sent}`, 10.5, W - pad * 2 - 18 - 64), { size: 10.5, cls: 'su' }))
+    out.push(text(pad + 18, y + 31, fitText(`${fmtTokens(tokens)} tokens  ·  ${fmtTime((p.endedAt ?? p.startedAt) - p.startedAt)}  ·  sent ${sent}${where ? `  ·  ${where}` : ''}`, 10.5, W - pad * 2 - 18 - 64), { size: 10.5, cls: 'su' }))
     out.push(meter(W - pad - 56, y + 26, 56, 4, max ? usd / max : 0, CLAY))
     if (i < top.length - 1) out.push(`<line class="ln" x1="${pad + 18}" y1="${y + rowH - 0.5}" x2="${W - pad}" y2="${y + rowH - 0.5}"/>`)
   })
   const height = 10 + top.length * rowH + 4
   const card = `<rect class="card" x="0.5" y="0.5" width="${W - 1}" height="${height - 1}" rx="12"/>`
-  const alt = `Costliest prompts: ${top.map(({ p, usd, tokens }, i) => `${i + 1}. ${p.text} ${fmtUsd(usd)}, ${fmtTokens(tokens)} tokens`).join('; ')}`
+  const alt = `${title}: ${top.map(({ p, usd, tokens }, i) => `${i + 1}. ${p.text} ${fmtUsd(usd)}, ${fmtTokens(tokens)} tokens`).join('; ')}`
   return { source: svg(W, height, card + out.join('')), height, alt }
 }
 
@@ -539,7 +543,7 @@ export function bandRow(
  * One rate-limit window: its pace, where that pace leads before it reloads, and a small chart
  * of the window so far (solid) and the pace carried on to the reload or to 100% (dashed).
  */
-export function burnCard(W: number, b: Burn, now: number): { source: string; height: number; alt: string } {
+export function burnCard(W: number, b: Burn, now: number, est?: LimitEstimate, minHeight = 0): { source: string; height: number; alt: string } {
   const pad = 14
   const inner = W - pad * 2
   const out: string[] = []
@@ -596,7 +600,106 @@ export function burnCard(W: number, b: Burn, now: number): { source: string; hei
   if (reset) out.push(text(W - pad, y, `reloads ${reset}`, { size: 10, cls: 'su', anchor: 'end' }))
   y += 12
 
-  const height = y
+  // Every session's use in this window, and what the rest of it is worth: label above value, so
+  // a half-width card beside the other limit still fits them.
+  const lines = est ? estimateLines(est, now) : []
+  if (lines.length) {
+    y += 6
+    out.push(`<line class="ln" x1="${pad}" y1="${y}" x2="${W - pad}" y2="${y}"/>`)
+    for (const l of lines) {
+      y += 16
+      out.push(text(pad, y, l.label, { size: 10.5, cls: 'su' }))
+      y += 15
+      out.push(text(pad, y, fitText(l.value, 11.5, inner), { size: 11.5, weight: 600, ...(l.color ? { fill: l.color } : {}) }))
+    }
+    y += 12
+  }
+
+  // Side by side, the shorter card is drawn as tall as the other.
+  const height = Math.max(y, minHeight)
   const card = `<rect class="card" x="0.5" y="0.5" width="${W - 1}" height="${height - 1}" rx="12"/>`
-  return { source: svg(W, height, card + out.join('')), height, alt: `${name}: ${Math.round(b.pct)}% used, ${rate}. ${line}` }
+  const estAlt = lines.length ? ` ${lines.map(l => `${l.label}: ${l.value}`).join('. ')}.` : ''
+  return { source: svg(W, height, card + out.join('')), height, alt: `${name}: ${Math.round(b.pct)}% used, ${rate}. ${line}${estAlt}` }
 }
+
+// ---- pane: all sessions ---------------------------------------------------------------
+
+/** A limit's all-sessions figures as labelled lines: what was used, the pace, and what is left. */
+export function estimateLines(e: LimitEstimate, now: number): { label: string; value: string; color?: string }[] {
+  const t = e.spent
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+  const out: { label: string; value: string; color?: string }[] = [
+    {
+      label: 'Used this window · all sessions',
+      value: `${fmtUsd(t.usd)} · ${fmtTokens(t.tokens)} tokens · ${plural(t.prompts, 'prompt')} · ${plural(t.sessions, 'session')}`,
+    },
+  ]
+  if (e.pace) {
+    const reload = e.resetAt !== undefined ? ` ${fmtResetAt(e.resetAt, now)}` : ''
+    out.push({
+      label: 'Spend pace',
+      value: `${fmtUsd(e.pace.usd)} / ${e.pace.perLabel}${e.usdAtReset !== undefined ? ` · ≈${fmtUsd(e.usdAtReset)} by the reload${reload}` : ''}`,
+    })
+  }
+  out.push(
+    e.left && e.perPoint
+      ? {
+          label: `Left · 1% ≈ ${fmtUsd(e.perPoint.usd)}`,
+          value: `≈${fmtUsd(e.left.usd)} · ${fmtTokens(e.left.tokens)} tokens${e.left.prompts !== undefined ? ` · ~${plural(e.left.prompts, 'prompt')}` : ''}`,
+          color: pctColor(e.pct),
+        }
+      : { label: 'Left', value: 'estimated once the limit has moved 2 points' },
+  )
+  return out
+}
+
+const STATE_LABEL: Record<SessionState, string> = { running: 'working', idle: 'idle', ended: 'closed', silent: 'not responding' }
+
+/** A session's row: what it is working on now, or what it last did. */
+export function sessionLine(e: LedgerEntry, now: number, isMine: boolean): { title: string; sub: string; state: SessionState } {
+  const state = stateOf(e, now)
+  const title = isMine ? `This session${e.label ? ` · ${e.label}` : ''}` : e.label || 'Untitled session'
+  if (state === 'running' && e.live) {
+    const l = e.live
+    const agents = l.agentsRunning ? ` · ${l.agentsRunning} subagent${l.agentsRunning === 1 ? '' : 's'} running` : ''
+    return { title, sub: `“${l.text || '(no text)'}” · ${fmtTime(now - l.startedAt)} · ≈${fmtUsd(l.usd)} · ${fmtTokens(l.tokens)} tokens${agents}`, state }
+  }
+  const since = state === 'ended' && e.endedAt !== undefined ? e.endedAt : (e.prompts.at(-1)?.endedAt ?? e.updatedAt)
+  const last = e.latest ? ` · last “${e.latest}”` : ''
+  return { title, sub: `${STATE_LABEL[state]} ${fmtUntil(now - since)} · ${fmtUsd(e.costUsd)} this session${last}`, state }
+}
+
+/** The sessions: one row each, the working ones with Claude at work beside them. */
+export function sessionsCard(W: number, list: LedgerEntry[], mine: string, now: number): { source: string; height: number; alt: string } {
+  const pad = 14
+  const rowH = 42
+  const out: string[] = []
+  const alts: string[] = []
+  list.forEach((e, i) => {
+    const y = 8 + i * rowH
+    const l = sessionLine(e, now, e.session === mine)
+    out.push(
+      l.state === 'running'
+        ? crab(pad + 8, y + 15, 16)
+        : l.state === 'idle'
+          ? statusMark(pad + 8, y + 15, 'done')
+          : `<circle cx="${pad + 8}" cy="${y + 15}" r="3.5" fill="${l.state === 'silent' ? '#C9A227' : '#9a9994'}"/>`,
+    )
+    out.push(text(pad + 24, y + 19, fitText(l.title, 13, W - pad * 2 - 24), { size: 13, weight: 600 }))
+    out.push(text(pad + 24, y + 34, fitText(l.sub, 11, W - pad * 2 - 24), { size: 11, cls: l.state === 'running' ? 'mu' : 'su' }))
+    if (i < list.length - 1) out.push(`<line class="ln" x1="${pad + 24}" y1="${y + rowH - 0.5}" x2="${W - pad}" y2="${y + rowH - 0.5}"/>`)
+    alts.push(`${l.title} (${STATE_LABEL[l.state]}): ${l.sub}`)
+  })
+  const height = 8 + list.length * rowH + 6
+  const card = `<rect class="card" x="0.5" y="0.5" width="${W - 1}" height="${height - 1}" rx="12"/>`
+  return { source: svg(W, height, card + out.join('')), height, alt: `Sessions: ${alts.join('; ')}` }
+}
+
+/** Today across every session. */
+export const todayTiles = (W: number, t: Totals) =>
+  tileGrid(W, [
+    { label: 'Cost today', value: fmtUsd(t.usd), sub: 'all sessions' },
+    { label: 'Tokens today', value: fmtTokens(t.tokens) },
+    { label: 'Prompts today', value: String(t.prompts) },
+    { label: 'Sessions today', value: String(t.sessions) },
+  ])

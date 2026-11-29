@@ -174,7 +174,9 @@ test('the statistics show when tokens reload and every model and tool call', asy
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
   const tiles = await svgProps(desk, /^Tokens reload in /)
   expect(tiles?.alt).toMatch(/^Tokens reload in 2h 14m \(5-hour · \d\d:\d\d\), Model calls 4, Tool calls 2, Prompts sent 2, Session cost \$1\.25/)
-  expect(tiles?.alt).toMatch(/7-day limit 40% \(resets \w{3} \d\d:\d\d\)/)
+  // The rate limits are the account's: they moved to All sessions, beside their burn rate.
+  expect(tiles?.alt).not.toMatch(/7-day limit/)
+  expect((await svgProps(desk, /^7-day limit: 40% used/))).toBeDefined()
   // The conversation card is gone, and the prompt card shows figures, not a bar.
   expect(await svgProps(desk, /^This conversation: /)).toBeUndefined()
   const card = await svgProps(desk, /^Working on: Second prompt/)
@@ -219,18 +221,18 @@ test('the burn rate reads each window’s pace and forecasts where it ends', asy
   await measure(35)
   await clock.advance(30 * 60_000)
   await measure(50)
-  expect(await burn('desktop')).toMatch(/^5-hour limit: 50% used, 30% \/ hour\. Hits 100% at \d\d:\d\d, 20m before it reloads$/)
+  expect(await burn('desktop')).toMatch(/^5-hour limit: 50% used, 30% \/ hour\. Hits 100% at \d\d:\d\d, 20m before it reloads( Used|$)/)
   expect(await burn('terminal')).toMatch(/30%\/hour · hits 100% at \d\d:\d\d, 20m before reload$/)
 
   // An idle hour: no rise over the lookback, so it stays put.
   await clock.advance(60 * 60_000)
   await measure(50)
-  expect(await burn('desktop')).toMatch(/No use lately: stays at 50% until it reloads \d\d:\d\d$/)
+  expect(await burn('desktop')).toMatch(/No use lately: stays at 50% until it reloads \d\d:\d\d( Used|$)/)
 
   // A slower pace that lasts to the reload: 50% → 55% over 75 minutes, 45 left: 58% at the reload.
   await clock.advance(15 * 60_000)
   await measure(55)
-  expect(await burn('desktop')).toMatch(/4\.0% \/ hour\. On pace for 58% when it reloads \d\d:\d\d$/)
+  expect(await burn('desktop')).toMatch(/4\.0% \/ hour\. On pace for 58% when it reloads \d\d:\d\d( Used|$)/)
 
   // The 7-day window has one reading: still measuring.
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
@@ -471,4 +473,108 @@ test('in the terminal the band is a framed bar that unfolds the full report', as
   expect(open).toMatch(/Statistics/)
   expect(open).toMatch(/This prompt/)
   await bar.unmount()
+})
+
+test('all sessions: the others’ work shows live, and each limit estimates what is left', async ($, on) => {
+  const start = Date.parse('2026-10-18T10:00:00Z')
+  const clock = mock.clock(on, { now: start })
+  // Another session, working right now, that finished a $0.50 prompt in this window.
+  mock.store(on, {
+    'global-ledger': [
+      {
+        session: 'other',
+        updatedAt: start + 29 * 60_000,
+        startedAt: start,
+        label: 'Deploy staging',
+        costUsd: 0.5,
+        live: { text: 'Roll back the API', startedAt: start + 25 * 60_000, model: 'claude-sonnet-5-5', usd: 0.12, tokens: 40_000, calls: 3, agentsRunning: 1 },
+        prompts: [{ id: 'o1', session: 'other', text: 'Deploy staging', startedAt: start + 5 * 60_000, endedAt: start + 15 * 60_000, status: 'done', usd: 0.5, tokens: 100_000, calls: 4 }],
+      },
+    ],
+  } as never)
+  on('session.measure', async () => ({ changed: [] }) as never)
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', async () => ({ text: '' }))
+  on('turn.step', async function* (_$, e) {
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: '',
+      toolUses: [],
+      stopReason: 'end_turn',
+      usage: { model: 'claude-opus-5-5', input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 20000, cache_creation_input_tokens: 0 },
+    } as never
+  })
+  const measure = (fiveHour: number, usd: number) =>
+    $.session.measure({
+      context: { tokens: 1000, window: 200_000, percent: 1 },
+      rateLimits: [
+        { kind: 'five_hour', percentUsed: fiveHour, resetsAt: '2026-10-18T13:00:00Z' },
+        { kind: 'seven_day', percentUsed: 30, resetsAt: '2026-10-22T09:00:00Z' },
+      ],
+      cost: { usd },
+      changed: ['rateLimits'],
+    } as never)
+
+  await measure(20, 0)
+  await clock.advance(10 * 60_000)
+  await $.turn.start({ text: 'Write the docs', turnId: 't1' })
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 } as never)) void _
+  await measure(22, 0.5)
+  await $.turn.complete({ turnId: 't1', reason: 'answer', isAborted: false, answer: '' } as never)
+  await clock.advance(20 * 60_000)
+  await measure(25, 0.5)
+
+  // $1.00 across both sessions moved the 5-hour limit 5 points: 1% ≈ $0.20, 75 left ≈ $15, ~30 prompts.
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: { title: 'Usage', isFocused: false, bodyColumns: 120, placement: 'dock' } as never })
+  expect(await desk.find({ type: 'Text', text: /^All sessions · 1 working elsewhere$/ })).toBeDefined()
+  const sessions = (await svgProps(desk, /^Sessions: /))?.alt
+  expect(sessions).toMatch(/This session · Write the docs \(idle\)/)
+  expect(sessions).toMatch(/Deploy staging \(working\): “Roll back the API” · 5m 00s · ≈\$0\.120 · 40k tokens · 1 subagent running/)
+  const five = (await svgProps(desk, /^5-hour limit: /))?.alt
+  expect(five).toMatch(/Used this window · all sessions: \$1\.00 · 122k tokens · 2 prompts · 2 sessions/)
+  expect(five).toMatch(/Left · 1% ≈ \$0\.200: ≈\$15\.00 · 1\.8M tokens · ~30 prompts/)
+  // Side by side: the two limits share the width.
+  const widths = (await desk.findAll({ type: 'Svg' })).map(x => x.props as { alt: string; width: number }).filter(p => /^(5-hour|7-day) limit: /.test(p.alt)).map(p => p.width)
+  expect(widths).toHaveLength(2)
+  expect(widths[0]).toBeLessThan(500)
+  expect((await svgProps(desk, /^Costliest prompts, all sessions: /))?.alt).toMatch(/Write the docs \$0\.500.*Deploy staging \$0\.500|Deploy staging \$0\.500.*Write the docs \$0\.500/)
+  await desk.unmount()
+
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
+  expect(await term.find({ type: 'Text', text: /Deploy staging/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /Left · 1% ≈ \$0\.200: ≈\$15\.00/ })).toBeDefined()
+  await term.unmount()
+})
+
+test('a cost reported just after a prompt completed is that prompt’s', async ($, on) => {
+  engine(on)
+  on('session.measure', async () => ({ changed: [] }) as never)
+  const measure = (usd: number) => $.session.measure({ context: { tokens: 1000, window: 200_000, percent: 1 }, rateLimits: [], cost: { usd }, changed: ['cost'] } as never)
+  await $.turn.start({ text: 'Count my tokens', turnId: 't1' })
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 } as never)) void _
+  await $.turn.complete({ turnId: 't1', reason: 'answer', isAborted: false, answer: '' } as never)
+  await measure(0.5)
+  const desk = await $.ui.mount({ ...BAND, surface: 'desktop', props: bandProps })
+  expect((await svgProps(desk, /claude-opus-5-5/))?.alt).toMatch(/≈\$0\.500/)
+  await desk.unmount()
+})
+
+test('a background subagent’s turn is not a prompt, and its hand-back reads as one', async ($, on) => {
+  engine(on)
+  await $.turn.start({ text: 'Write the docs', turnId: 't1' })
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 } as never)) void _
+  // The background agent's own run starts a turn carrying its agentId.
+  await $.turn.start({ text: 'Reply with the word hi.', turnId: 'b1', agentId: 'bg1' } as never)
+  let term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
+  expect(await term.find({ type: 'Text', text: /Write the docs/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /Reply with the word hi/ })).toBeUndefined()
+  await term.unmount()
+
+  await $.turn.complete({ turnId: 't1', reason: 'answer', isAborted: false, answer: '' } as never)
+  await $.turn.start({ text: '<agent-message from="bg1">\n[Subagent hand-back] hi', turnId: 't2' })
+  term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
+  expect(await term.find({ type: 'Text', text: /“Subagent hand-back”/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /agent-message/ })).toBeUndefined()
+  await term.unmount()
 })

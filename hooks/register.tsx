@@ -3,12 +3,14 @@ import type { Elements, EngineInterface, Register, RenderSurface, SessionUsage, 
 
 import { addSamples, burnOf } from './burn'
 import { costliest, isRewrite, lastCallOf, learnTtl, promptsUntil, rewriteUsd, warmFor } from './cache'
-import type { AgentRun, BurnSample, CacheTtl, CompactPoint, ConversationTotals, ModelUse, PromptRow, PromptRun, RateLimit, RunStatus, SessionFigures, Tokens } from '../types'
+import { costliestEvery, dayStart, everyPrompt, limitEstimate, putEntry, sessionsToShow, stateOf, totalsOf, upsertPrompts } from './global'
+import type { AgentRun, BurnSample, CacheTtl, CompactPoint, ConversationTotals, LedgerEntry, LedgerPrompt, LiveRun, ModelUse, PromptRow, PromptRun, RateLimit, RunStatus, SessionFigures, Tokens } from '../types'
 import {
   agentRow,
   bandRow,
   burnCard,
   cacheHit,
+  estimateLines,
   fmtResetAt,
   fmtTime,
   fmtTokens,
@@ -21,7 +23,10 @@ import {
   PARTS,
   modelColor,
   promptCard,
+  sessionLine,
+  sessionsCard,
   sessionTiles,
+  todayTiles,
   topCard,
   total,
   whereOf,
@@ -72,6 +77,159 @@ const barOpen = atom({ plugin: 'usage-panel', key: 'barOpen' } as const, false)
 
 // The cache lifetime, in the store: it is the account's, learned once for every session.
 const TTL = 'cache-ttl'
+
+// ---- all sessions -------------------------------------------------------------------
+//
+// Every session writes its own entry to one ledger in the store: what it is working on now and
+// the prompts it finished. Each writes its whole entry, so an entry another session's write raced
+// past comes back on this one's next write; the heartbeat makes that within half a minute.
+
+const LEDGER = 'global-ledger'
+const readLedger = async ($: EngineInterface): Promise<LedgerEntry[]> => ((await $.store.get(LEDGER)) as LedgerEntry[] | undefined) ?? []
+
+const sessionKey = atom({ plugin: 'usage-panel', key: 'sessionKey' } as const, '')
+const posted = atom({ plugin: 'usage-panel', key: 'posted' } as const, [] as LedgerPrompt[])
+const othersSeen = atom({ plugin: 'usage-panel', key: 'othersSeen' } as const, 0)
+
+/** How often a session posts what it is doing: while a prompt runs, and as a heartbeat otherwise. */
+const POST_RUNNING_MS = 3000
+const POST_IDLE_MS = 30_000
+/** How often a session reads the others' entries. */
+const READ_OTHERS_MS = 3000
+let postedAt = 0
+let readAt = 0
+
+const newKey = (at: number): string => `${at.toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+
+async function keyOf($: EngineInterface): Promise<string> {
+  const held = await read($, sessionKey)
+  if (held) return held
+  const key = newKey(await $.clock.now())
+  await update($, sessionKey, () => key)
+  return key
+}
+
+/** A prompt's cost: how much the session's total grew while it ran. */
+const promptCost = (p: PromptRun, sessionUsd: number): number =>
+  Math.max(0, (p.costAtEnd ?? (p.status === 'running' ? sessionUsd : p.costAtStart)) - p.costAtStart)
+
+const promptCalls = (p: PromptRun): number => p.calls + p.agents.reduce((n, a) => n + a.calls, 0)
+
+/** A prompt as the ledger keeps it; a running one counts as ending now, so far. */
+const toLedger = (p: PromptRun, session: string, sessionUsd: number, at: number): LedgerPrompt => ({
+  id: p.turnId,
+  session,
+  text: oneLine(p.text, 160),
+  startedAt: p.startedAt,
+  endedAt: p.endedAt ?? at,
+  status: p.status,
+  usd: promptCost(p, sessionUsd),
+  tokens: total(promptTokens(p)),
+  calls: promptCalls(p),
+})
+
+const liveOf = (list: PromptRun[], sessionUsd: number): LiveRun | undefined => {
+  const p = list.findLast(r => r.status === 'running')
+  if (!p) return undefined
+  return {
+    text: oneLine(p.text, 160),
+    startedAt: p.startedAt,
+    model: mainModelOf(normalize(p)),
+    usd: promptCost(p, sessionUsd),
+    tokens: total(promptTokens(p)),
+    calls: promptCalls(p),
+    agentsRunning: p.agents.filter(a => a.status === 'running').length,
+  }
+}
+
+/** This session's entry as of now, from its own state: what the pane shows for it, and what it posts. */
+// Reads state only, so a render may call it too.
+async function ownEntry($: EngineInterface, at: number, key: string, ended = false): Promise<LedgerEntry> {
+  const list = (await read($, prompts)).map(normalize)
+  const s = await read($, session)
+  const promptRows = await read($, rows)
+  const finished = list.filter(p => p.status !== 'running' && p.endedAt !== undefined).map(p => toLedger(p, key, s.costUsd, at))
+  const done = upsertPrompts(await read($, posted), finished, at)
+  const first = promptRows[0]?.text ?? done[0]?.text ?? list[0]?.text
+  const latest = promptRows.at(-1)?.text ?? list.at(-1)?.text
+  return {
+    session: key,
+    updatedAt: at,
+    startedAt: Math.min(at, done[0]?.startedAt ?? at, list[0]?.startedAt ?? at),
+    label: first ? oneLine(first, 80) : '',
+    latest: latest && latest !== first ? oneLine(latest, 80) : undefined,
+    costUsd: s.costUsd,
+    endedAt: ended ? at : undefined,
+    live: ended ? undefined : liveOf(list, s.costUsd),
+    prompts: done,
+  }
+}
+
+/** Posts this session's entry to the ledger. */
+async function post($: EngineInterface, ended = false): Promise<void> {
+  try {
+    const at = await $.clock.now()
+    const entry = await ownEntry($, at, await keyOf($), ended)
+    await update($, posted, () => entry.prompts)
+    await $.store.set(LEDGER, putEntry(await readLedger($), entry, at))
+    postedAt = at
+  } catch {
+    // Bookkeeping only: the next event or heartbeat posts again.
+  }
+}
+
+// Whether this module's ticker runs. A reload of the mod mid-session starts no session, so the
+// first event after it starts the ticker again (module scope starts over with the reload).
+let ticking = false
+
+// Set once the session has started: an event that finds it set with no ticker running follows a reload.
+const hasStarted = atom({ plugin: 'usage-panel', key: 'hasStarted' } as const, false)
+
+async function resume($: EngineInterface): Promise<void> {
+  if (!ticking && (await read($, hasStarted))) tick($)
+}
+
+/**
+ * Once a second: saves rows seen drawn, posts and reads the all-sessions ledger, and ticks running
+ * clocks and the cache's countdown; when nothing runs and the cache has lapsed, once a minute, for
+ * the reload countdown.
+ */
+function tick($: EngineInterface): void {
+  if (ticking) return
+  ticking = true
+  $.clock.every(1000, () => {
+    void (async () => {
+      await saveDrawn($)
+      const at = await $.clock.now()
+      const list = await read($, prompts)
+      const isRunning = list.some(p => p.status === 'running' || p.agents.some(a => a.status === 'running'))
+      // All sessions: post what this one is doing, and read what the others are.
+      if (at - postedAt >= (isRunning ? POST_RUNNING_MS : POST_IDLE_MS)) await post($)
+      if (at - readAt >= READ_OTHERS_MS) {
+        const others = await readOthers($, at)
+        // Another session's clock ticks here too while it works.
+        if (others.some(e => stateOf(e, at) === 'running')) {
+          await update($, now, () => at)
+          return
+        }
+      }
+      // A second past the lapse too, so the band turns cold on time.
+      const isWarm = (warmFor(list, await read($, cacheTtl), at) ?? -Infinity) > -1000
+      if (!isRunning && !isWarm && Math.floor(at / 60_000) === Math.floor((await read($, now)) / 60_000)) return
+      await update($, now, () => at)
+    })()
+  })
+}
+
+/** Reads the others' entries; the pane redraws when one of them moved. */
+async function readOthers($: EngineInterface, at: number): Promise<LedgerEntry[]> {
+  readAt = at
+  const key = await read($, sessionKey)
+  const others = (await readLedger($)).filter(e => e.session !== key)
+  const latest = Math.max(0, ...others.map(e => e.updatedAt))
+  if (latest !== (await read($, othersSeen))) await update($, othersSeen, () => latest)
+  return others
+}
 
 /** Where the context compacts: /context's window less its compaction buffer, estimated locally. */
 async function measureCompact($: EngineInterface): Promise<void> {
@@ -153,6 +311,9 @@ const statusOf = (reason: string): RunStatus => (reason === 'answer' ? 'done' : 
 const normalize = (p: PromptRun): PromptRun => ({ ...p, models: p.models ?? [] })
 
 const norm = (s: string): string => s.replace(/\s+/g, ' ').trim()
+
+// A turn a background subagent's hand-back started reads as that, not as the message's markup.
+const promptText = (text: string): string => (/^\s*<agent-message /.test(text) ? 'Subagent hand-back' : text)
 
 // Your own prompts: typed here or sent from the Remote Control bridge.
 const isPersons = (origin: { kind: string } | undefined): boolean => origin?.kind === 'composer' || origin?.kind === 'bridge'
@@ -280,6 +441,28 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
   const focus = latest
   const agents = focus ? ordered(focus.agents) : []
 
+  // All sessions: the others as they last posted, this one from its own state (live, to the second).
+  // `othersSeen` subscribes the pane to their posts.
+  await read($, othersSeen)
+  const key = (await read($, sessionKey)) || 'this-session'
+  const mine = await ownEntry($, at, key)
+  const others = (await readLedger($)).filter(e => e.session !== key)
+  const running = list.filter(p => p.status === 'running').map(p => toLedger(p, key, s.costUsd, at))
+  const every = everyPrompt(others, key, [...mine.prompts, ...running])
+  const shown = sessionsToShow([...others, mine], key, at, 6)
+  const today = totalsOf(every, dayStart(at), at)
+  const limits = s.rateLimits.map(r => {
+    const b = burnOf(r, samples, at)
+    return { r, b, est: limitEstimate(b, every, at) }
+  })
+  const topEvery = costliestEvery(every, at - 7 * 24 * 60 * 60_000, TOP).map(p => ({
+    p,
+    usd: p.usd,
+    tokens: p.tokens,
+    where: p.session === key ? 'this session' : (others.find(e => e.session === p.session)?.label ?? 'another session'),
+  }))
+  const elsewhere = others.filter(e => stateOf(e, at) === 'running').length
+
   if (surface !== 'terminal' && 'Svg' in ui) {
     const { Svg } = ui
     const W = Math.max(260, Math.min(900, (bodyColumns || 48) * 8 - 8))
@@ -328,15 +511,47 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
             <Svg key="top" source={topDrawn.source} alt={topDrawn.alt} width={W} height={topDrawn.height} />
           </Box>
         )}
-        {s.rateLimits.length > 0 && (
-          <Box flexDirection="column" gap={1}>
-            <Text bold>Burn rate</Text>
-            {s.rateLimits.map(r => {
-              const c = burnCard(W, burnOf(r, samples, at), at)
-              return <Svg key={`burn:${r.kind}`} source={c.source} alt={c.alt} width={W} height={c.height} />
-            })}
-          </Box>
-        )}
+        <Box flexDirection="column" gap={1}>
+          <Text bold>
+            All sessions{elsewhere ? ` · ${elsewhere} working elsewhere` : ''}
+          </Text>
+          {(() => {
+            const c = sessionsCard(W, shown, key, at)
+            return <Svg key="sessions" source={c.source} alt={c.alt} width={W} height={c.height} />
+          })()}
+          {(() => {
+            const c = todayTiles(W, today)
+            return <Svg key="today" source={c.source} alt={c.alt} width={W} height={c.height} />
+          })()}
+          {limits.length > 0 && <Text bold>Burn rate</Text>}
+          {limits.length > 0 &&
+            (() => {
+              // Side by side when the pane is wide enough, each as tall as the taller.
+              const isRow = limits.length > 1 && W >= 560
+              // Room for the Box's gap, whatever it measures on this surface.
+              const gap = 16
+              const cw = isRow ? Math.floor((W - gap * (limits.length - 1)) / limits.length) : W
+              const tall = isRow ? Math.max(...limits.map(l => burnCard(cw, l.b, at, l.est).height)) : 0
+              const cards = limits.map(l => ({ kind: l.r.kind, ...burnCard(cw, l.b, at, l.est, tall) }))
+              return (
+                <Box key="burn" flexDirection={isRow ? 'row' : 'column'} gap={1}>
+                  {cards.map(c => (
+                    <Svg key={`burn:${c.kind}`} source={c.source} alt={c.alt} width={cw} height={c.height} />
+                  ))}
+                </Box>
+              )
+            })()}
+          {topEvery.length >= 2 &&
+            (() => {
+              const c = topCard(W, topEvery, at, 'Costliest prompts, all sessions')
+              return (
+                <Box key="top-every" flexDirection="column">
+                  <Text bold>Costliest prompts · all sessions, 7 days</Text>
+                  <Svg source={c.source} alt={c.alt} width={W} height={c.height} />
+                </Box>
+              )
+            })()}
+        </Box>
       </Box>
     )
   }
@@ -389,13 +604,6 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
           <Text dimColor> · +{fmtTokens(forecast.perPrompt)} per prompt</Text>
         </Text>
       )}
-      {s.rateLimits.map(r => (
-        <Text key={r.kind} wrap="truncate-end">
-          {'  '}
-          {(LIMIT_NAME[r.kind] ?? r.kind).padEnd(7)} <Text color={pctColor(r.percentUsed)}>{bar(r.percentUsed, barW)}</Text> {Math.round(r.percentUsed)}%
-          <Text dimColor>{resetOf(r.resetsAt)}</Text>
-        </Text>
-      ))}
 
       <Box marginTop={1} flexDirection="column">
         <Text bold>This prompt</Text>
@@ -468,11 +676,76 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
           ))}
         </Box>
       )}
-      {s.rateLimits.length > 0 && (
+      <Box marginTop={1} flexDirection="column">
+        <Text bold>
+          All sessions{elsewhere ? ` · ${elsewhere} working elsewhere` : ''}
+        </Text>
+        {shown.map(e => {
+          const l = sessionLine(e, at, e.session === key)
+          return (
+            <Box key={`session:${e.session}`} flexDirection="column">
+              <Text wrap="truncate-end">
+                {'  '}
+                <Text color={l.state === 'running' ? 'cyan' : l.state === 'silent' ? 'yellow' : undefined} dimColor={l.state === 'ended'}>
+                  {l.state === 'running' ? '●' : l.state === 'idle' ? '✓' : '○'}
+                </Text>{' '}
+                <Text bold>{l.title}</Text>
+              </Text>
+              <Text dimColor wrap="truncate-end">
+                {'    '}
+                {l.sub}
+              </Text>
+            </Box>
+          )
+        })}
+        <Text wrap="truncate-end">
+          {'  '}Today <Text bold>{fmtUsd(today.usd)}</Text>
+          <Text dimColor>
+            {' '}
+            · {fmtTokens(today.tokens)} tokens · {today.prompts} prompts · {today.sessions} sessions
+          </Text>
+        </Text>
+      </Box>
+      {limits.length > 0 && (
+        <Box marginTop={1} flexDirection="column">
+          <Text bold>Limits · all sessions</Text>
+          {limits.map(({ r, est }) => (
+            <Box key={`limit:${r.kind}`} flexDirection="column">
+              <Text wrap="truncate-end">
+                {'  '}
+                {(LIMIT_NAME[r.kind] ?? r.kind).padEnd(7)} <Text color={pctColor(r.percentUsed)}>{bar(r.percentUsed, barW)}</Text> {Math.round(r.percentUsed)}%
+                <Text dimColor>{resetOf(r.resetsAt)}</Text>
+              </Text>
+              {estimateLines(est, at).map(l => (
+                <Text key={l.label} wrap="truncate-end">
+                  {'          '}
+                  <Text dimColor>{l.label}: </Text>
+                  <Text color={l.color ? pctColor(r.percentUsed) : undefined}>{l.value}</Text>
+                </Text>
+              ))}
+            </Box>
+          ))}
+        </Box>
+      )}
+      {topEvery.length >= 2 && (
+        <Box marginTop={1} flexDirection="column">
+          <Text bold>Costliest prompts · all sessions, 7 days</Text>
+          {topEvery.map(({ p, usd, tokens, where }, i) => (
+            <Text key={`top-every:${p.session}:${p.id}`} wrap="truncate-end">
+              {'  '}
+              {i + 1}. <Text bold>{fmtUsd(usd).padStart(6)}</Text> “{oneLine(p.text, cols - 40) || '(no text)'}”
+              <Text dimColor>
+                {' '}
+                · {fmtTokens(tokens)} tok · {where}
+              </Text>
+            </Text>
+          ))}
+        </Box>
+      )}
+      {limits.length > 0 && (
         <Box marginTop={1} flexDirection="column">
           <Text bold>Burn rate</Text>
-          {s.rateLimits.map(r => {
-            const b = burnOf(r, samples, at)
+          {limits.map(({ r, b }) => {
             const f = b.forecast
             const pace = b.rate === undefined ? 'measuring…' : `${b.rate >= 10 ? Math.round(b.rate) : b.rate.toFixed(1)}%/${b.perLabel}`
             const reset = b.resetAt !== undefined ? fmtResetAt(b.resetAt, at) : ''
@@ -612,20 +885,9 @@ export const register: Register = on => {
     const ttl = (await $.store.get(TTL)) as CacheTtl | undefined
     if (ttl) await update($, cacheTtl, () => ttl)
     void measureCompact($)
-    // Once a second: saves rows seen drawn, and ticks running clocks and the cache's countdown;
-    // when nothing runs and the cache has lapsed, once a minute, for the reload countdown.
-    $.clock.every(1000, () => {
-      void (async () => {
-        await saveDrawn($)
-        const at = await $.clock.now()
-        const list = await read($, prompts)
-        const isRunning = list.some(p => p.status === 'running' || p.agents.some(a => a.status === 'running'))
-        // A second past the lapse too, so the band turns cold on time.
-        const isWarm = (warmFor(list, await read($, cacheTtl), at) ?? -Infinity) > -1000
-        if (!isRunning && !isWarm && Math.floor(at / 60_000) === Math.floor((await read($, now)) / 60_000)) return
-        await update($, now, () => at)
-      })()
-    })
+    void post($)
+    await update($, hasStarted, () => true)
+    tick($)
     if (await hasDesktop($)) void $.ui.open({ id: PANE, title: TITLE })
     return started
   })
@@ -643,9 +905,13 @@ export const register: Register = on => {
       : { text: (await toggleBar($)) ? 'Usage bar expanded.' : 'Usage bar folded.' },
   )
 
-  // /clear starts the session over.
+  // /clear starts the session over. Its prompts so far stay in the ledger under the old key, which
+  // closes; the session carries on under a new one.
   on('session.end', async ($, e, next) => {
+    await post($, true)
     if (e.reason === 'clear') {
+      await update($, sessionKey, () => '')
+      await update($, posted, () => [])
       await update($, prompts, () => [])
       await update($, rows, () => [])
       await update($, totals, () => null)
@@ -656,8 +922,17 @@ export const register: Register = on => {
 
   // Cost, context and rate limits, as the status line and /cost see them.
   on('session.measure', async ($, e, next) => {
+    await resume($)
     const result = await next(e)
     await update($, session, () => figures(e))
+    // The cost often lands just after the prompt completed: it belongs to that prompt, while no
+    // newer one has started.
+    const usd = figures(e).costUsd
+    const last = (await read($, prompts)).at(-1)
+    if (last && last.status !== 'running' && last.costAtEnd !== undefined && usd > last.costAtEnd) {
+      await update($, prompts, list => list.map(p => (p === list.at(-1) ? { ...p, costAtEnd: usd } : p)))
+      await post($)
+    }
     if (e.rateLimits.length) {
       const at = await $.clock.now()
       const kept = await readSamples($)
@@ -670,6 +945,7 @@ export const register: Register = on => {
 
   // Your prompts as the conversation keeps them, by row id: the prompt list.
   on('session.append', { door: 'prompt' }, async ($, e, next) => {
+    await resume($)
     const result = await next(e)
     await saveDrawn($)
     if (!e.agentId && isPersons(e.origin)) {
@@ -695,13 +971,17 @@ export const register: Register = on => {
 
   // A main-loop turn: one per prompt (a subagent's run raises none).
   on('turn.start', async ($, e, next) => {
+    await resume($)
     const result = await next(e)
+    // A background subagent's run starts a turn of its own: it is not a prompt (its calls are
+    // filed under its spawn), and must not close the prompt that is running.
+    if ((e as { agentId?: string }).agentId) return result
     await saveDrawn($)
     const at = await $.clock.now()
     const { costUsd } = await read($, session)
     const run: PromptRun = {
       turnId: result.turnId ?? e.turnId,
-      text: e.text,
+      text: promptText(e.text),
       status: 'running',
       startedAt: at,
       model: '',
@@ -717,11 +997,13 @@ export const register: Register = on => {
       [...list.map(p => (p.status === 'running' ? { ...p, status: 'aborted' as const, endedAt: p.endedAt ?? at } : p)), run].slice(-KEEP),
     )
     await update($, now, () => at)
+    await post($)
     return result
   })
 
   // Every model call, main loop or subagent: tokens, model and the tools it asked for.
   on('turn.step', async function* ($, e, next) {
+    await resume($)
     const calledAt = await $.clock.now()
     const result = yield* next(e)
     const usage = result.usage
@@ -807,6 +1089,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e)) // bookkeeping only: never stand in a spawn's way
 
   on('turn.complete', async ($, e, next) => {
+    await resume($)
     const result = await next(e)
     const at = await $.clock.now()
     const status = statusOf(e.reason)
@@ -821,6 +1104,7 @@ export const register: Register = on => {
       await measureCompact($)
     }
     await update($, now, () => at)
+    await post($)
     return result
   })
 

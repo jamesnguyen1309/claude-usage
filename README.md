@@ -6,7 +6,7 @@
 
 `usage-panel` is a Claude Code mod: a live **Usage** pane beside the conversation and a one-line band above the prompt input.
 
-![version](https://img.shields.io/badge/version-0.11.0-7F77DD) ![Claude Code](https://img.shields.io/badge/Claude%20Code-mod-D97757) ![surfaces](https://img.shields.io/badge/desktop%20%2B%20terminal-supported-1D9E75) ![license](https://img.shields.io/badge/license-MIT-888780) ![pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjamesnguyen1309%2Fclaude-usage%2Fmain%2F.github%2Fbadges%2Fpulls.json) ![unique pulls in the last 14 days](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjamesnguyen1309%2Fclaude-usage%2Fmain%2F.github%2Fbadges%2Funique-pulls.json)
+![version](https://img.shields.io/badge/version-0.12.0-7F77DD) ![Claude Code](https://img.shields.io/badge/Claude%20Code-mod-D97757) ![surfaces](https://img.shields.io/badge/desktop%20%2B%20terminal-supported-1D9E75) ![license](https://img.shields.io/badge/license-MIT-888780) ![pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjamesnguyen1309%2Fclaude-usage%2Fmain%2F.github%2Fbadges%2Fpulls.json) ![unique pulls in the last 14 days](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjamesnguyen1309%2Fclaude-usage%2Fmain%2F.github%2Fbadges%2Funique-pulls.json)
 
 </div>
 
@@ -76,11 +76,11 @@ One line for the prompt in progress (or the last one):
 
 | Section | Shows |
 | --- | --- |
-| **Statistics** | when your tokens next reload (a countdown to the soonest rate-limit reset, and which window), model and tool calls across the conversation, prompts sent, session cost, context window fill, how many prompts until auto-compact at your recent growth per prompt (*~6 prompts · +20k per prompt*), and the 5-hour and 7-day limits with when each resets. Meters turn amber at 70% and red at 90%. |
+| **Statistics** | when your tokens next reload (a countdown to the soonest rate-limit reset, and which window), model and tool calls across the conversation, prompts sent, session cost, context window fill, how many prompts until auto-compact at your recent growth per prompt (*~6 prompts · +20k per prompt*). Meters turn amber at 70% and red at 90%. |
 | **This prompt** | total tokens; input, output, cache reads and writes, the cache hit rate and tokens per call; each model that worked on it, with its id, calls, tokens, share of the prompt and whether it ran the main conversation or subagents |
 | **Subagents** | each subagent the prompt started, nested under the one that started it: live status, model, time, calls, tools and tokens |
 | **Costliest prompts** | the session's five most expensive finished prompts, costliest first: what you asked, its cost, tokens and time |
-| **Burn rate** | for the 5-hour and 7-day limits, how fast each is being used (% per hour, % per day) and where that pace leads: *Hits 100% at 14:52, 1h 22m before it reloads* in red, or *On pace for 71% when it reloads*. A small chart shows the window so far, solid, and the pace carried on, dashed. |
+| **All sessions** | every Claude Code session on this machine, live: what each is working on now (its prompt, time, cost, tokens and running subagents) or how long it has been idle, so you can see the others without switching to them. Then today across all sessions (cost, tokens, prompts, sessions), and the **5-hour and 7-day limits**, side by side when the pane is wide: each with how far it is used and when it resets, its **burn rate** (% per hour or per day, and where that pace leads: *Hits 100% at 14:52, 1h 22m before it reloads* in red, or *On pace for 71% when it reloads*) on a chart of the window so far, solid, and the pace carried on, dashed, and the **all-sessions estimate**: what every session used in the window, the spend pace and where it leads by the reload, and what is left (*≈$15.00 · 1.8M tokens · ~30 prompts, 1% ≈ $0.20*). Last, the five costliest prompts of the past 7 days across every session. |
 
 ### Warnings
 
@@ -118,7 +118,9 @@ claude plugin marketplace remove claude-usage && claude plugin marketplace add j
 - **A cache rewrite's cost** is its share of the prompt's cost, with each kind of token weighed by its price relative to fresh input (output 5×, cache read 0.1×, cache write 1.25× or 2× for the hour-long cache). Subagents on cheaper models make it a slight overestimate.
 - **Prompts until auto-compact** compares the context with the point where it compacts, the window less the compaction buffer as `/context` shows them, at the average growth over your last few prompts.
 - **Burn-rate readings** are kept across sessions, since the limits are your account's; readings older than 8 days are dropped.
-- **Per session:** each session shows only its own prompts, and keeps its latest 50 (Costliest prompts picks from those). *Prompts sent* also counts the ones sent before the mod loaded, once the conversation has drawn them.
+- **Per session:** Statistics, This prompt, Subagents and Costliest prompts show only this session's prompts, and it keeps its latest 50. *Prompts sent* also counts the ones sent before the mod loaded, once the conversation has drawn them.
+- **All sessions:** each session posts what it is doing to a ledger kept by Claude Code's mod store (on this machine, like the burn-rate readings): every 3 seconds while a prompt runs, every 30 seconds otherwise, plus its finished prompts for the past 8 days. A session that has not posted for 2 minutes shows as *not responding*, and as *closed* once it has been silent for 10 minutes (a terminal tab or window shut without exiting); one that exits says so at once. A background subagent's run is filed under the prompt that started it, and the turn its hand-back starts is listed as *Subagent hand-back*. Sessions that started before this version, and Claude use outside Claude Code (claude.ai, the API), are not in the ledger.
+- **What is left of a limit** is estimated from how far the limit moved since its first reading in the window against what every session used meanwhile: one point's worth of dollars and tokens, times the points left. It needs the limit to move 2 points first. Use outside these sessions counts against the limit but not in the ledger, so the estimate errs low then.
 - **Nothing leaves your machine:** the mod reads Claude Code's own figures, and reads or writes no files.
 
 ## 🛠 Develop
@@ -135,6 +137,7 @@ claude --plugin-dir .      # run a session with this working copy
 | `hooks/draw.ts` | the desktop drawings (SVG) |
 | `hooks/burn.ts` | the burn rate and its forecast |
 | `hooks/cache.ts` | the cache countdown and rewrites, the auto-compact forecast, the costliest prompts |
+| `hooks/global.ts` | the all-sessions ledger: each session's entry, the totals, and each limit's estimate |
 | `types/index.d.ts` | the state contract |
 | `tests/usage-panel.test.ts` | behaviour tests |
 | `install.sh` | installs or updates the mod on a device |

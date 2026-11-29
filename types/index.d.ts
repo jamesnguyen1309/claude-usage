@@ -95,6 +95,47 @@ export type SessionFigures = {
   rateLimits: RateLimit[]
 }
 
+/** One finished prompt as the all-sessions ledger keeps it (in the store, across sessions). */
+export type LedgerPrompt = {
+  /** The prompt's turn id: unique within its session. */
+  id: string
+  session: string
+  text: string
+  startedAt: number
+  endedAt: number
+  status: RunStatus
+  usd: number
+  tokens: number
+  calls: number
+}
+
+/** What a session is working on right now, as it last posted it. */
+export type LiveRun = {
+  text: string
+  startedAt: number
+  model: string
+  usd: number
+  tokens: number
+  calls: number
+  agentsRunning: number
+}
+
+/** One session's entry in the all-sessions ledger: written by that session alone. */
+export type LedgerEntry = {
+  session: string
+  /** When the session last wrote it ($.clock.now() ms): a heartbeat while it is open. */
+  updatedAt: number
+  startedAt: number
+  /** The session's first prompt, to tell it apart; its latest too. */
+  label: string
+  latest?: string
+  costUsd: number
+  /** Set when the session closed (not by /clear). */
+  endedAt?: number
+  live?: LiveRun
+  prompts: LedgerPrompt[]
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'usage-panel': {
@@ -110,6 +151,14 @@ declare module 'claude-code' {
       cacheTtl: CacheTtl
       /** Whether the terminal's floating bar shows the full report. */
       barOpen: boolean
+      /** This session's key in the all-sessions ledger: a new one after /clear. */
+      sessionKey: string
+      /** This session's finished prompts as posted to the ledger (all of them, not only the latest 50). */
+      posted: LedgerPrompt[]
+      /** The other sessions' latest write seen in the ledger: the pane redraws when it moves. */
+      othersSeen: number
+      /** Set once the session started: an event that finds no ticker running then follows a reload. */
+      hasStarted: boolean
     }
   }
 }
