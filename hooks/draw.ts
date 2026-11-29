@@ -705,82 +705,73 @@ export function sessionLine(e: LedgerEntry, now: number, isMine: boolean): { tit
   return { title, sub: `${STATE_LABEL[state]} ${fmtUntil(now - since)}${last}`, state }
 }
 
+const SESSION_HUE = ['#D97757', '#7F77DD', '#1D9E75', '#378ADD', '#C98A2B', '#C2577A']
+
+/** A session's hue in the list: amber while it waits on you, clay for this one, else by its place. */
+export const sessionHue = (state: SessionState, isMine: boolean, index: number): string =>
+  state === 'waiting' ? NEEDS_YOU : isMine ? CLAY : (SESSION_HUE[(index % (SESSION_HUE.length - 1)) + 1] ?? '#888780')
+
+/** The mark beside a session's title: Claude at work, a pulsing "!" waiting on you, a check, a dot. */
+export function sessionMark(state: SessionState): { source: string; height: number } {
+  const S = 18
+  const c = S / 2
+  const body =
+    state === 'waiting'
+      ? `<circle class="live" cx="${c}" cy="${c}" r="7.5" fill="${NEEDS_YOU}"/>` + text(c, c + 4, '!', { size: 11, weight: 800, anchor: 'middle', fill: '#ffffff' })
+      : state === 'running'
+        ? crab(c, c, 16)
+        : state === 'idle'
+          ? statusMark(c, c, 'done')
+          : `<circle cx="${c}" cy="${c}" r="3.5" fill="${state === 'silent' ? '#C9A227' : '#9a9994'}"/>`
+  return { source: svg(S, S, body), height: S }
+}
+
 /** How far back the sessions' activity strips reach. */
 export const LANE_MS = 5 * 60 * 60_000
 
-const SESSION_HUE = ['#D97757', '#7F77DD', '#1D9E75', '#378ADD', '#C98A2B', '#C2577A']
-
 /**
- * The sessions: one row each, what it is doing, and under it a strip of its prompts over the last
- * five hours (each prompt a block from when it started to when it ended, deeper for costlier ones;
- * the one in progress pulses). One time axis for all, so overlapping work lines up. A session that
- * waits on you is lit in amber, so it catches the eye.
+ * Under a session's title: what it is doing (amber while it waits on you), and a strip of its
+ * prompts over the last five hours, each a block from when it started to when it ended, deeper
+ * for costlier ones, the one in progress pulsing. Every session's strip shares one time axis.
  */
-export function sessionsCard(W: number, list: LedgerEntry[], mine: string, now: number): { source: string; height: number; alt: string } {
-  const pad = 14
-  const rowH = 62
+export function sessionBody(
+  W: number,
+  e: LedgerEntry,
+  now: number,
+  o: { isMine: boolean; index: number; maxUsd: number },
+): { source: string; height: number; alt: string } {
+  const l = sessionLine(e, now, o.isMine)
+  const isWaiting = l.state === 'waiting'
+  const hue = sessionHue(l.state, o.isMine, o.index)
   const from = now - LANE_MS
-  const x0 = pad + 24
-  const x1 = W - pad
-  const fx = (t: number) => x0 + ((Math.min(now, Math.max(from, t)) - from) / LANE_MS) * (x1 - x0)
-  const maxUsd = Math.max(0.01, ...list.flatMap(e => e.prompts.filter(p => p.endedAt > from).map(p => p.usd)))
+  const fx = (t: number) => ((Math.min(now, Math.max(from, t)) - from) / LANE_MS) * W
   const out: string[] = []
-  const alts: string[] = []
-  list.forEach((e, i) => {
-    const y = 10 + i * rowH
-    const l = sessionLine(e, now, e.session === mine)
-    const isWaiting = l.state === 'waiting'
-    const hue = isWaiting ? NEEDS_YOU : e.session === mine ? CLAY : (SESSION_HUE[(i % (SESSION_HUE.length - 1)) + 1] ?? '#888780')
-    if (isWaiting) {
-      // The row lit: a soft amber band with a bar down its left edge.
-      out.push(`<rect x="6" y="${y - 4}" width="${W - 12}" height="${rowH - 4}" rx="9" fill="${NEEDS_YOU}" opacity="0.13"/>`)
-      out.push(`<rect x="6" y="${y - 4}" width="3.5" height="${rowH - 4}" rx="1.75" fill="${NEEDS_YOU}"/>`)
-    }
-    out.push(
-      isWaiting
-        ? `<circle class="live" cx="${pad + 8}" cy="${y + 12}" r="7.5" fill="${NEEDS_YOU}"/>` +
-            text(pad + 8, y + 16, '!', { size: 11, weight: 800, anchor: 'middle', fill: '#ffffff' })
-        : l.state === 'running'
-          ? crab(pad + 8, y + 12, 16)
-          : l.state === 'idle'
-            ? statusMark(pad + 8, y + 12, 'done')
-            : `<circle cx="${pad + 8}" cy="${y + 12}" r="3.5" fill="${l.state === 'silent' ? '#C9A227' : '#9a9994'}"/>`,
-    )
-    // The session's cost at the right, its name taking the rest.
-    const cost = fmtUsd(e.costUsd)
-    const costW = textWidth(cost, 12.5, false, true) + 10
-    out.push(text(x0, y + 16, fitText(l.title, 13, x1 - x0 - costW), { size: 13, weight: isWaiting ? 700 : 600 }))
-    out.push(text(x1, y + 16, cost, { size: 12.5, weight: 650, anchor: 'end', cls: l.state === 'ended' ? 'mu' : 'fg' }))
-    out.push(text(x0, y + 31, fitText(l.sub, 11, x1 - x0), { size: 11, ...(isWaiting ? { fill: NEEDS_YOU, weight: 600 } : { cls: l.state === 'running' ? 'mu' : 'su' }) }))
-    // The strip.
-    const ly = y + 40
-    out.push(`<rect class="track" x="${x0}" y="${ly}" width="${x1 - x0}" height="8" rx="3" opacity="0.6"/>`)
-    for (const p of e.prompts) {
-      if (p.endedAt <= from) continue
-      const a = fx(p.startedAt)
-      const w = Math.max(2.5, fx(p.endedAt) - a)
-      const depth = 0.35 + 0.65 * Math.min(1, p.usd / maxUsd)
-      out.push(`<rect x="${a.toFixed(1)}" y="${ly}" width="${w.toFixed(1)}" height="8" rx="2" fill="${hue}" opacity="${depth.toFixed(2)}"/>`)
-    }
-    if ((l.state === 'running' || isWaiting) && e.live) {
-      const a = fx(e.live.startedAt)
-      out.push(`<rect class="live" x="${a.toFixed(1)}" y="${ly - 1}" width="${Math.max(3, fx(now) - a).toFixed(1)}" height="10" rx="2.5" fill="${hue}"/>`)
-    }
-    if (i < list.length - 1 && !isWaiting && sessionLine(list[i + 1]!, now, list[i + 1]!.session === mine).state !== 'waiting') {
-      out.push(`<line class="ln" x1="${x0}" y1="${y + rowH - 4.5}" x2="${x1}" y2="${y + rowH - 4.5}"/>`)
-    }
-    alts.push(`${l.title} (${STATE_LABEL[l.state]}): ${l.sub}`)
-  })
-  // The axis: the hours under the last strip.
-  const ay = 10 + list.length * rowH + 4
-  for (let h = 0; h <= 5; h++) {
-    const x = x0 + (h / 5) * (x1 - x0)
-    const label = h === 5 ? 'now' : `${5 - h}h ago`
-    out.push(text(x, ay, label, { size: 9.5, cls: 'su', anchor: h === 0 ? 'start' : h === 5 ? 'end' : 'middle' }))
+  out.push(text(0, 12, fitText(l.sub, 11, W), { size: 11, ...(isWaiting ? { fill: NEEDS_YOU, weight: 600 } : { cls: l.state === 'running' ? 'mu' : 'su' }) }))
+  const ly = 22
+  out.push(`<rect class="track" x="0" y="${ly}" width="${W}" height="8" rx="3" opacity="0.6"/>`)
+  for (const p of e.prompts) {
+    if (p.endedAt <= from) continue
+    const a = fx(p.startedAt)
+    const w = Math.max(2.5, fx(p.endedAt) - a)
+    const depth = 0.35 + 0.65 * Math.min(1, p.usd / Math.max(0.01, o.maxUsd))
+    out.push(`<rect x="${a.toFixed(1)}" y="${ly}" width="${w.toFixed(1)}" height="8" rx="2" fill="${hue}" opacity="${depth.toFixed(2)}"/>`)
   }
-  const height = ay + 10
-  const card = `<rect class="card" x="0.5" y="0.5" width="${W - 1}" height="${height - 1}" rx="12"/>`
-  return { source: svg(W, height, card + out.join('')), height, alt: `Sessions: ${alts.join('; ')}` }
+  if ((l.state === 'running' || isWaiting) && e.live) {
+    const a = fx(e.live.startedAt)
+    out.push(`<rect class="live" x="${a.toFixed(1)}" y="${ly - 1}" width="${Math.max(3, fx(now) - a).toFixed(1)}" height="10" rx="2.5" fill="${hue}"/>`)
+  }
+  const height = ly + 12
+  return { source: svg(W, height, out.join('')), height, alt: `${l.title} (${STATE_LABEL[l.state]}): ${l.sub}` }
+}
+
+/** The hours under the sessions' strips, its alt the whole list in words. */
+export function sessionsAxis(W: number, alts: string[]): { source: string; height: number; alt: string } {
+  const out: string[] = []
+  for (let h = 0; h <= 5; h++) {
+    const x = (h / 5) * W
+    out.push(text(x, 11, h === 5 ? 'now' : `${5 - h}h ago`, { size: 9.5, cls: 'su', anchor: h === 0 ? 'start' : h === 5 ? 'end' : 'middle' }))
+  }
+  return { source: svg(W, 16, out.join('')), height: 16, alt: `Sessions: ${alts.join('; ')}` }
 }
 
 /**

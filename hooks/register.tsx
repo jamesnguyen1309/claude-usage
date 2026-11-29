@@ -26,7 +26,9 @@ import {
   NEEDS_YOU,
   promptCard,
   sessionLine,
-  sessionsCard,
+  sessionBody,
+  sessionMark,
+  sessionsAxis,
   sessionTiles,
   todayCard,
   topCard,
@@ -267,6 +269,12 @@ async function openSession($: EngineInterface, sessionId: string): Promise<void>
     $.ui.toast(`Could not open that session: ${String(error)}`)
   }
 }
+
+/** Text set inside a markdown link, its markup characters taken literally. */
+const mdEscape = (s: string): string => s.replace(/[\\`*_[\]()<>#!|~]/g, c => `\\${c}`)
+
+/** A session's state in a word, for the mark's alt. */
+const STATE_WORD: Record<string, string> = { waiting: 'Needs your answer', running: 'Working', idle: 'Idle', ended: 'Closed', silent: 'Not responding' }
 
 /** Reads the others' entries; the pane redraws when one of them moved. */
 async function readOthers($: EngineInterface, at: number): Promise<LedgerEntry[]> {
@@ -561,20 +569,63 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
             {sessionsTitle}
           </Text>
           {(() => {
-            const c = sessionsCard(W, shown, key, at)
-            return <Svg key="sessions" source={c.source} alt={c.alt} width={W} height={c.height} />
-          })()}
-          {(() => {
-            // The other sessions the desktop app draws, each a button that switches to it there.
-            const { Button } = ui
-            const linked = shown.filter(e => e.session !== key && e.sessionId && e.isDesktop && stateOf(e, at) !== 'ended')
-            if (!linked.length) return null
+            // A card per session: its mark, its title (a link that switches the desktop app to it,
+            // where it has one there), its cost, then what it is doing and its strip, drawn.
+            const { Markdown } = ui as Elements['desktop']
+            const inner = W - 28
+            const from = at - LANE_MS
+            const maxUsd = Math.max(0.01, ...shown.flatMap(e => e.prompts.filter(p => p.endedAt > from).map(p => p.usd)))
+            const alts: string[] = []
+            const cards = shown.map((e, i) => {
+              const isMine = e.session === key
+              const l = sessionLine(e, at, isMine)
+              const mark = sessionMark(l.state)
+              const body = sessionBody(inner, e, at, { isMine, index: i, maxUsd })
+              alts.push(body.alt)
+              const href = `https://claude.ai/#usage-panel-open-${e.session}`
+              const canOpen = !isMine && !!e.sessionId && e.isDesktop === true && l.state !== 'ended'
+              const title = canOpen ? (
+                <Markdown
+                  key={`title:${e.session}`}
+                  text={`**[${mdEscape(oneLine(l.title, 80))}](${href})**`}
+                  pressableLinks={[href]}
+                  onLinkPress={() => openSession($, e.sessionId ?? '')}
+                />
+              ) : (
+                <Text key={`title:${e.session}`} bold dimColor={l.state === 'ended'} wrap="truncate-end">
+                  {l.title}
+                </Text>
+              )
+              return (
+                <Box
+                  key={`session:${e.session}`}
+                  flexDirection="column"
+                  borderStyle="round"
+                  borderColor={l.state === 'waiting' ? 'warning' : 'subtle'}
+                  paddingX="sm"
+                  paddingY="xs"
+                  gap="xs"
+                >
+                  <Box flexDirection="row" alignItems="center" justifyContent="space-between" gap="sm">
+                    <Box flexDirection="row" alignItems="center" gap="sm" flexShrink={1}>
+                      <Svg source={mark.source} alt={STATE_WORD[l.state] ?? l.state} width={18} height={18} />
+                      {title}
+                    </Box>
+                    <Text bold dimColor={l.state === 'ended'}>
+                      {fmtUsd(e.costUsd)}
+                    </Text>
+                  </Box>
+                  <Svg source={body.source} alt={body.alt} />
+                </Box>
+              )
+            })
+            const axis = sessionsAxis(inner, alts)
             return (
-              <Box key="open" flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
-                <Text dimColor>Open</Text>
-                {linked.map(e => (
-                  <Button key={`open:${e.session}`} variant={stateOf(e, at) === 'waiting' ? 'primary' : undefined} label={oneLine(e.label || 'Untitled session', 32)} onPress={() => void openSession($, e.sessionId ?? '')} />
-                ))}
+              <Box key="sessions" flexDirection="column" gap="xs">
+                {cards}
+                <Box paddingX="sm">
+                  <Svg source={axis.source} alt={axis.alt} />
+                </Box>
               </Box>
             )
           })()}

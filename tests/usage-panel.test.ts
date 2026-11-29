@@ -539,9 +539,9 @@ test('all sessions: the others’ work shows live, and each limit estimates what
   const sessions = (await svgProps(desk, /^Sessions: /))?.alt
   expect(sessions).toMatch(/This session · Write the docs \(idle\)/)
   expect(sessions).toMatch(/Deploy staging \(working\): “Roll back the API” · 5m 00s · ≈\$0\.120 · 40k tokens · 1 subagent running/)
-  // Another session the desktop app draws: a button that switches to it there.
-  expect((await desk.find({ type: 'Button', key: 'open:other' }))?.props).toMatchObject({ label: 'Deploy staging' })
-  await desk.press({ key: 'open:other' })
+  // Another session the desktop app draws: its title is a link that switches to it there.
+  expect((await desk.find({ type: 'Markdown', key: 'title:other' }))?.props).toMatchObject({ text: '**[Deploy staging](https://claude.ai/#usage-panel-open-other)**' })
+  await desk.press({ key: 'title:other', link: { href: 'https://claude.ai/#usage-panel-open-other' } } as never)
   expect(ran.at(-1)).toBe('claude://resume?session=11111111-2222-4333-8444-555555555555')
   const five = (await svgProps(desk, /^5-hour limit: /))?.alt
   expect(five).toMatch(/Used this window · all sessions: \$1\.00 · 122k tokens · 2 prompts · 2 sessions/)
@@ -653,7 +653,8 @@ test('a session waiting on your answer is lit, listed first, and announced once'
   expect(await desk.find({ type: 'Text', text: /^All sessions · 1 needs you$/ })).toBeDefined()
   const sessions = (await svgProps(desk, /^Sessions: /))?.alt
   expect(sessions).toMatch(/^Sessions: Deploy staging \(needs your answer\): Needs your answer: permission to use Bash · waiting 1m 38s · “Push the release”; This session/)
-  expect((await desk.find({ type: 'Button', key: 'open:deploy' }))?.props).toMatchObject({ variant: 'primary' })
+  expect(await desk.find({ type: 'Markdown', key: 'title:deploy' })).toBeDefined()
+  expect((await desk.findAll({ type: 'Box' })).some(b => b.props.borderColor === 'warning')).toBe(true)
   await desk.unmount()
 
   const term = await $.ui.mount({ ...PANE, surface: 'terminal', props: paneProps })
