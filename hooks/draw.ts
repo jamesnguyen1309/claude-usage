@@ -738,7 +738,7 @@ export function sessionBody(
   W: number,
   e: LedgerEntry,
   now: number,
-  o: { isMine: boolean; index: number; maxUsd: number },
+  o: { isMine: boolean; index: number; maxUsd: number; rule?: boolean },
 ): { source: string; height: number; alt: string } {
   const l = sessionLine(e, now, o.isMine)
   const isWaiting = l.state === 'waiting'
@@ -760,7 +760,9 @@ export function sessionBody(
     const a = fx(e.live.startedAt)
     out.push(`<rect class="live" x="${a.toFixed(1)}" y="${ly - 1}" width="${Math.max(3, fx(now) - a).toFixed(1)}" height="10" rx="2.5" fill="${hue}"/>`)
   }
-  const height = ly + 12
+  // A rule under the strip parts this session from the next.
+  if (o.rule) out.push(`<line class="ln" x1="0" y1="${ly + 17.5}" x2="${W}" y2="${ly + 17.5}"/>`)
+  const height = ly + (o.rule ? 19 : 12)
   return { source: svg(W, height, out.join('')), height, alt: `${l.title} (${STATE_LABEL[l.state]}): ${l.sub}` }
 }
 

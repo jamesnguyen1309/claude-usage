@@ -580,7 +580,10 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
               const isMine = e.session === key
               const l = sessionLine(e, at, isMine)
               const mark = sessionMark(l.state)
-              const body = sessionBody(inner, e, at, { isMine, index: i, maxUsd })
+              // Cards sit unframed, a rule between them; only one waiting on you is framed, in amber.
+              const nextWaits = i + 1 < shown.length && stateOf(shown[i + 1]!, at) === 'waiting'
+              const isWaiting = l.state === 'waiting'
+              const body = sessionBody(inner, e, at, { isMine, index: i, maxUsd, rule: !isWaiting && !nextWaits && i < shown.length - 1 })
               alts.push(body.alt)
               const href = `https://claude.ai/#usage-panel-open-${e.session}`
               const canOpen = !isMine && !!e.sessionId && e.isDesktop === true && l.state !== 'ended'
@@ -600,8 +603,8 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
                 <Box
                   key={`session:${e.session}`}
                   flexDirection="column"
-                  borderStyle="round"
-                  borderColor={l.state === 'waiting' ? 'warning' : 'subtle'}
+                  borderStyle={l.state === 'waiting' ? 'round' : undefined}
+                  borderColor={l.state === 'waiting' ? 'warning' : undefined}
                   paddingX="sm"
                   paddingY="xs"
                   gap="xs"
