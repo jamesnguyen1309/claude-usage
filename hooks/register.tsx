@@ -178,6 +178,7 @@ async function ownEntry($: EngineInterface, at: number, key: string, ended = fal
     updatedAt: at,
     startedAt: Math.min(at, done[0]?.startedAt ?? at, list[0]?.startedAt ?? at),
     label: first ? oneLine(first, 80) : '',
+    ...(titleSeen.title ? { title: titleSeen.title } : {}),
     latest: latest && latest !== first ? oneLine(latest, 80) : undefined,
     costUsd: s.costUsd,
     endedAt: ended ? at : undefined,
@@ -191,11 +192,48 @@ async function ownEntry($: EngineInterface, at: number, key: string, ended = fal
 // every entry so another session's pane can link to it.
 let selfId: { sessionId: string; isDesktop: boolean } | undefined
 
+// The session's title as the sidebar shows it: the latest custom title its transcript holds, read
+// from the transcript's tail at most every 30 seconds, and only when the transcript grew.
+const TITLE_EVERY_MS = 30_000
+const TITLE_TAIL = 256 * 1024
+let titleSeen: { at: number; size: number; title?: string } = { at: -Infinity, size: -1 }
+
+async function readTitle($: EngineInterface, at: number): Promise<string | undefined> {
+  if (at - titleSeen.at < TITLE_EVERY_MS) return titleSeen.title
+  titleSeen = { ...titleSeen, at }
+  try {
+    const { transcriptPath } = await $.session.info()
+    const { size } = await $.fs.stat(transcriptPath)
+    if (size === titleSeen.size) return titleSeen.title
+    const offset = Math.max(0, size - TITLE_TAIL)
+    const tail = (await $.fs.read(transcriptPath, { offset, length: size - offset })) as string
+    let title = titleSeen.title
+    for (const line of tail.split('\n')) {
+      if (!line.includes('"custom-title"')) continue
+      try {
+        const row = JSON.parse(line) as { type?: string; customTitle?: string }
+        if (row.type === 'custom-title' && row.customTitle?.trim()) title = oneLine(row.customTitle, 80)
+      } catch {
+        // A row cut by the tail's start: the next one says it again.
+      }
+    }
+    titleSeen = { at, size, title }
+  } catch {
+    // No transcript yet, or reads refused: the first prompt names the session instead.
+  }
+  return titleSeen.title
+}
+
 async function post($: EngineInterface, ended = false): Promise<void> {
   try {
     const at = await $.clock.now()
-    selfId ??= { sessionId: await $.session.id(), isDesktop: await hasDesktop($) }
-    const entry = { ...(await ownEntry($, at, await keyOf($), ended)), ...selfId }
+    try {
+      selfId ??= { sessionId: await $.session.id(), isDesktop: await hasDesktop($) }
+    } catch {
+      // Unknown for now: the entry goes without a link, and the next post asks again.
+    }
+    const title = await readTitle($, at)
+    const entry = { ...(await ownEntry($, at, await keyOf($), ended)), ...selfId, ...(title ? { title } : {}) }
     await update($, posted, () => entry.prompts)
     await $.store.set(LEDGER, putEntry(await readLedger($), entry, at))
     postedAt = at
@@ -291,7 +329,7 @@ async function readOthers($: EngineInterface, at: number): Promise<LedgerEntry[]
     if (announced.has(id)) continue
     announced.add(id)
     const what = w.kind === 'question' ? (w.tool === 'ExitPlanMode' ? 'a plan to approve' : 'a question') : `permission to use ${w.tool}`
-    $.ui.toast(`“${oneLine(e.label || 'A session', 48)}” needs your answer: ${what}`, { timeoutMs: 10_000 })
+    $.ui.toast(`“${oneLine(e.title || e.label || 'A session', 48)}” needs your answer: ${what}`, { timeoutMs: 10_000 })
   }
   return others
 }
@@ -505,7 +543,7 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
   const others = (await readLedger($)).filter(e => e.session !== key)
   const running = list.filter(p => p.status === 'running').map(p => toLedger(p, key, s.costUsd, at))
   const every = everyPrompt(others, key, [...mine.prompts, ...running])
-  const shown = sessionsToShow([...others, mine], key, at, 6)
+  const shown = sessionsToShow([...others, mine], key, at)
   const today = totalsOf(every, dayStart(at), at)
   const hourly = hourlyUsd(every, dayStart(at), at)
   const limits = s.rateLimits.map(r => {
@@ -516,7 +554,7 @@ async function report($: EngineInterface, ui: Elements[RenderSurface], surface: 
     p,
     usd: p.usd,
     tokens: p.tokens,
-    where: p.session === key ? 'this session' : (others.find(e => e.session === p.session)?.label ?? 'another session'),
+    where: p.session === key ? 'this session' : ((o => o?.title || o?.label)(others.find(e => e.session === p.session)) ?? 'another session'),
   }))
   const elsewhere = others.filter(e => stateOf(e, at) === 'running').length
   // Sessions waiting on you, this one included: they lead the heading, in amber where it can be.

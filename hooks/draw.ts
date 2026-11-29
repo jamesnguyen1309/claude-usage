@@ -689,7 +689,8 @@ export const NEEDS_YOU = '#D9930D'
 /** A session's row: what it is working on now, what it waits on you for, or what it last did. */
 export function sessionLine(e: LedgerEntry, now: number, isMine: boolean): { title: string; sub: string; state: SessionState } {
   const state = stateOf(e, now)
-  const title = isMine ? `This session${e.label ? ` · ${e.label}` : ''}` : e.label || 'Untitled session'
+  const name = e.title || e.label
+  const title = isMine ? `This session${name ? ` · ${name}` : ''}` : name || 'Untitled session'
   if (state === 'waiting' && e.live?.waiting) {
     const w = e.live.waiting
     const what = w.kind === 'question' ? (w.tool === 'ExitPlanMode' ? 'a plan to approve' : 'a question for you') : `permission to use ${w.tool}`

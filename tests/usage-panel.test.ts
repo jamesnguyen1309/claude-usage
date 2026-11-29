@@ -681,3 +681,49 @@ test('this session counts as waiting once a permission prompt has asked you for 
   await clock.advance(5_000)
   expect(await sessionsAlt()).toMatch(/This session · Ship it \(needs your answer\): Needs your answer: permission to use Bash · waiting 5s/)
 })
+
+test('all sessions lists every open session, however many, and none closed or silent', async ($, on) => {
+  const start = Date.parse('2026-10-18T10:00:00Z')
+  mock.clock(on, { now: start })
+  const open = Array.from({ length: 8 }, (_, i) => ({
+    session: `open${i}`, updatedAt: start - 30_000, startedAt: start - 60 * 60_000, label: `Open session ${i + 1}`, costUsd: 0.1, prompts: [],
+  }))
+  mock.store(on, {
+    'global-ledger': [
+      ...open,
+      { session: 'closed', updatedAt: start - 60_000, endedAt: start - 60_000, startedAt: start - 90 * 60_000, label: 'Closed session', costUsd: 0.4, prompts: [] },
+      { session: 'silent', updatedAt: start - 5 * 60_000, startedAt: start - 90 * 60_000, label: 'Silent session', costUsd: 0.3, prompts: [] },
+    ],
+  } as never)
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
+  const sessions = (await svgProps(desk, /^Sessions: /))?.alt ?? ''
+  // This session and all eight open ones; the closed and the silent one drop out.
+  expect(sessions.split('; ')).toHaveLength(9)
+  expect(sessions).toMatch(/Open session 8 \(idle\)/)
+  expect(sessions).not.toMatch(/Closed session|Silent session/)
+  await desk.unmount()
+})
+
+test('sessions are named by their sidebar title, read from the transcript, not their first prompt', async ($, on) => {
+  const start = Date.parse('2026-10-18T10:00:00Z')
+  mock.clock(on, { now: start })
+  mock.store(on, {
+    'global-ledger': [
+      { session: 'vault', updatedAt: start, startedAt: start - 60 * 60_000, label: 'lets create a app, its like a small profile page', title: 'Couple vault app', costUsd: 0.4, prompts: [] },
+    ],
+  } as never)
+  // This session's transcript: rows, then the title the app gave it.
+  const transcript = ['{"type":"user","message":"Ship it"}', '{"type":"custom-title","customTitle":"Release pipeline","sessionId":"s1"}', ''].join('\n')
+  on('session.info', async () => ({ value: { transcriptPath: '/sessions/s1.jsonl' } }) as never)
+  on('fs.stat', async () => ({ value: { kind: 'file', size: transcript.length, mtimeMs: start, isLink: false } }) as never)
+  on('fs.read', async () => ({ value: transcript }) as never)
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  await $.turn.start({ text: 'Ship it', turnId: 't1' })
+
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: paneProps })
+  const sessions = (await svgProps(desk, /^Sessions: /))?.alt ?? ''
+  expect(sessions).toMatch(/This session · Release pipeline \(working\)/)
+  expect(sessions).toMatch(/Couple vault app \(idle\)/)
+  expect(sessions).not.toMatch(/lets create a app/)
+  await desk.unmount()
+})

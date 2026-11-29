@@ -122,6 +122,8 @@ export type LedgerEntry = {
   sessionId?: string
   /** Whether the desktop app draws it, so a link there switches to it rather than importing it. */
   isDesktop?: boolean
+  /** The session's title, as the desktop app's sidebar names it (its transcript's latest custom title). */
+  title?: string
   /** When the session last wrote it ($.clock.now() ms): a heartbeat while it is open. */
   updatedAt: number
   startedAt: number
