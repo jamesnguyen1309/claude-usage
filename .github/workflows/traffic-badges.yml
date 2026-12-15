@@ -1,6 +1,8 @@
 # Once a day: keeps the clone traffic GitHub would drop after 14 days, and refreshes the README's
 # pulls badges. Needs the secret TRAFFIC_TOKEN: a fine-grained token for this repository with
-# Administration read-only (the built-in GITHUB_TOKEN can't read traffic).
+# Administration read-only (the built-in GITHUB_TOKEN can't read traffic). Fine-grained tokens
+# expire (30 days by default): when this run fails with "TRAFFIC_TOKEN was refused", make a new
+# token and paste it into the secret. Clone days older than 14 days can't be fetched again.
 name: Traffic badges
 
 on:
@@ -15,12 +17,21 @@ jobs:
   badges:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Read traffic and write the badges
         env:
           GH_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
-        run: bash .github/scripts/traffic-badges.sh "${{ github.repository }}"
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The TRAFFIC_TOKEN secret is missing. Add a fine-grained token with Administration: read-only for this repository."
+            exit 1
+          fi
+          if ! gh api "repos/${{ github.repository }}/traffic/clones" --silent; then
+            echo "::error::TRAFFIC_TOKEN was refused. It has most likely expired: make a new token and update the secret."
+            exit 1
+          fi
+          bash .github/scripts/traffic-badges.sh "${{ github.repository }}"
 
       - name: Commit what changed
         run: |
